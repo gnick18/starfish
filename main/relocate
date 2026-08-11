@@ -170,7 +170,7 @@ blastn                 $opts{blastopts}\n\n";
 
 	$datestring = localtime();
 	print "[$datestring] searching chunks against $opts{'database'}..\n";
-	my ($hits) = Blast_chunks($chunks, $assemblies, \%opts);
+	my ($hits, $ambiguous) = Blast_chunks($chunks, $assemblies, \%opts);
 	my $nHitChunk = scalar keys %{$hits};
 	print "[$datestring] $nHitChunk of $nChunk chunks have at least one passing alignment\n";
 
@@ -185,7 +185,7 @@ blastn                 $opts{blastopts}\n\n";
 
 	$datestring = localtime();
 	print "[$datestring] walking co-linear runs to find synteny breakpoints..\n";
-	my ($calls) = Call_breakpoints($chunks, $hits, $capCoords, \%contigLength, \%opts, $minElementLength, $maxElementLength);
+	my ($calls) = Call_breakpoints($chunks, $hits, $capCoords, \%contigLength, \%opts, $minElementLength, $maxElementLength, $ambiguous);
 
 	########################################
 	#### OUTPUT ############################
@@ -260,14 +260,26 @@ sub Tile_chunks {
 
 sub Blast_chunks {
 	my ($chunks, $assemblies, $opts) = @_;
+	# A chunk that is mostly N is an assembly GAP in the source, and a gap is indistinguishable
+	# from a synteny break if it is simply searched and found to have no hits. Left unhandled it
+	# fabricates boundaries out of missing data. Such chunks are excluded from the search and
+	# recorded, so the walk can stop on them as no-data rather than treating them as a break.
+	my %ambiguous;
 	my $queryFile = "$opts->{'outdir'}/$opts->{'prefix'}.chunks.fna";
 	my ($QRY) = Open_FH($queryFile);
 	foreach my $chunkID (nsort keys %{$chunks}) {
 		my (undef, $genomeID, $contigID, $begin, $end) = @{$chunks->{$chunkID}};
 		my $seq = substr($assemblies->{$genomeID}->{$contigID}, $begin - 1, $end - $begin + 1);
+		my $nCount = ($seq =~ tr/Nn//);
+		if ($nCount > 0.5 * length($seq)) {
+			$ambiguous{$chunkID} = 1;
+			next;
+		}
 		print $QRY ">$chunkID\n$seq\n";
 	}
 	close($QRY);
+	my $nAmb = scalar keys %ambiguous;
+	print "  $nAmb chunks skipped as assembly gaps (>50% N); they are treated as missing data, not as synteny breaks\n" if ($nAmb > 0);
 
 	my $hitFile = "$opts->{'outdir'}/$opts->{'prefix'}.chunks.blastn";
 	my $cmd = "blastn -query $queryFile -db $opts->{'database'} -num_threads $opts->{'threads'} -outfmt '6 qseqid sseqid pident length qstart qend sstart send evalue bitscore' $opts->{'blastopts'} -perc_identity $opts->{'pid'} > $hitFile";
@@ -292,11 +304,11 @@ sub Blast_chunks {
 		}
 	}
 	close($IN);
-	return(\%best);
+	return(\%best, \%ambiguous);
 }
 
 sub Call_breakpoints {
-	my ($chunks, $hits, $capCoords, $contigLength, $opts, $minElementLength, $maxElementLength) = @_;
+	my ($chunks, $hits, $capCoords, $contigLength, $opts, $minElementLength, $maxElementLength, $ambiguous) = @_;
 	my $chunkSize = $opts->{'chunk'};
 	my $maxJump   = $opts->{'maxjump'};
 	my $minAnchor = $opts->{'minanchor'};
@@ -341,7 +353,7 @@ sub Call_breakpoints {
 
 			my %res;
 			foreach my $side ('L', 'R') {
-				$res{$side} = Walk_side($bySide{$captainID}{$side}, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $opts->{'nSteps'});
+				$res{$side} = Walk_side($bySide{$captainID}{$side}, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $opts->{'nSteps'}, $ambiguous);
 			}
 
 			my $anchor = 1 + $res{'L'}->{'nColinear'} + $res{'R'}->{'nColinear'};
@@ -372,6 +384,9 @@ sub Call_breakpoints {
 				if ($r->{'stopReason'} eq 'contig_edge') {
 					$sideCall{$side} = 'UNSCORABLE';
 					push @warn, "${side}:contig_edge";
+				} elsif ($r->{'stopReason'} eq 'assembly_gap') {
+					$sideCall{$side} = 'UNSCORABLE';
+					push @warn, "${side}:assembly_gap";
 				} elsif ($r->{'stopReason'} eq 'tiling_limit') {
 					$sideCall{$side} = 'CO_LINEAR';
 					push @warn, "${side}:tiling_limit";
@@ -447,7 +462,7 @@ sub Walk_side {
 	# Walk chunks outward from the captain on one side and find where co-linearity with one
 	# target contig stops. Co-linear means: consecutive chunks land on that contig, in consistent
 	# order, in one orientation, with target gaps no larger than --maxjump.
-	my ($sideChunks, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $nSteps) = @_;
+	my ($sideChunks, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $nSteps, $ambiguous) = @_;
 	my %out = (nColinear => 0, colinearBeyond => 0, srcEdge => undef, tgtEdge => undef, stopReason => 'break');
 	return(\%out) if (not defined $sideChunks);
 
@@ -455,10 +470,15 @@ sub Walk_side {
 	my ($prevLo, $prevHi, $prevStrand);
 	my $n = 0;
 	my $broke = 0;
+	my $hitGap = 0;
 	my $lastK = -1;
 
 	foreach my $k (@ks) {
 		my $chunkID = $sideChunks->{$k};
+		if (exists $ambiguous->{$chunkID}) {
+			$hitGap = 1; # assembly gap in the source: we cannot tell a break from missing sequence
+			last;
+		}
 		my $h = (exists $hits->{$chunkID}) ? $hits->{$chunkID}->{$tContig} : undef;
 		if (not defined $h) {
 			$broke = 1;
@@ -482,7 +502,9 @@ sub Walk_side {
 
 	# Why did the walk stop? Tiling stops early on the SOURCE side when the source contig ends,
 	# and stops at --length max otherwise; those are opposite conclusions.
-	if (!$broke && $n > 0 && $lastK == $ks[-1]) {
+	if ($hitGap) {
+		$out{'stopReason'} = 'assembly_gap';
+	} elsif (!$broke && $n > 0 && $lastK == $ks[-1]) {
 		$out{'stopReason'} = (scalar @ks < $nSteps) ? 'contig_edge' : 'tiling_limit';
 	}
 	# the target contig can also end mid-walk, which is a lack of data regardless of the source
