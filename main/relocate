@@ -70,6 +70,14 @@ Optional:
                            the error this module exists to measure.
 --refinewin         INT    bp each side of a coarse boundary to re-align directly.
                            (default: 15000)
+--startradius       INT    bp tiled either side of the captain on the FIRST round.
+                           captains whose walk reaches this limit are re-tiled
+                           further; those that broke earlier are done. measured
+                           on this corpus, 50kb resolves 83% of walks at 6.5%
+                           of the query volume of a full --length tiling.
+                           (default: 50000)
+--growth            INT    factor the radius grows by each round.
+                           (default: 4)
 --samegenome               also compare a captain against copies in its OWN
                            genome. valid presence\/presence evidence on an
                            identical host background, but tandem and nested
@@ -109,6 +117,8 @@ main: {
 		'samegenome',
 		'refine!',
 		'refinewin=i',
+		'startradius=i',
+		'growth=i',
 		'threads|T=i',
 		'h|help');
 	Opts_check(\%opts);
@@ -141,19 +151,46 @@ blastn                 $opts{blastopts}\n\n";
 	foreach my $path (keys %{$assemblyPaths}) {
 		usage("\nError: assembly file $path does not exist or is empty\n") if (! -s $path);
 	}
-	my ($assemblies) = Fasta_hash_many_files($assemblyPaths);
-	($assemblies) = Add_genome_to_sequence($assemblies, $opts{'separator'});
-
-	# contig lengths, needed to tell a real synteny break from running off a contig
-	my %contigLength;
-	foreach my $genomeID (keys %{$assemblies}) {
-		foreach my $contigID (keys %{$assemblies->{$genomeID}}) {
-			$contigLength{$contigID} = length($assemblies->{$genomeID}->{$contigID});
-		}
-	}
-
 	my ($captains) = Glofish_bed_hash($opts{'bed'});
 	my ($capCoords) = Parse_captains($captains, $opts{'idtag'}, $opts{'separator'});
+
+	# LOAD SEQUENCE ONLY WHERE IT IS NEEDED.
+	#
+	# Chunks are cut from the SOURCE genome of each captain, so only genomes carrying a captain in
+	# --bed need their sequence held. Every other genome is a BLAST target, and blastn reads the
+	# database off disk -- what this process needs from a target is contig LENGTHS, to tell a real
+	# synteny break from running off the end of a contig.
+	#
+	# This is the difference between a job that fits and one that does not. Under the captain-split
+	# design every job sees the whole genus, and holding all of Aspergillus would be ~55 GB of
+	# resident sequence; holding only the source genomes of one 400-captain chunk is a small
+	# fraction of that. Target sequence is loaded on demand for the refinement pass, which fires on
+	# a few dozen pairs per run rather than on every comparison.
+	my %needSeq;
+	foreach my $captainID (keys %{$capCoords}) { $needSeq{$capCoords->{$captainID}->[0]} = 1; }
+	my (%assemblies, %contigLength);
+	my $nseq = 0;
+	foreach my $path (sort keys %{$assemblyPaths}) {
+		my ($gid, $header);
+		open(my $FA, '<', $path) or usage("\nError: cannot open $path\n");
+		while (my $line = <$FA>) {
+			chomp $line;
+			if ($line =~ m/^>([^\s]+)/) {
+				$header = $1;
+				($gid) = split/\Q$opts{'separator'}\E/, $header;
+				$contigLength{$header} = 0;
+			} elsif (defined $header) {
+				$contigLength{$header} += length($line);
+				$assemblies{$gid}{$header} .= $line if ($needSeq{$gid});
+			}
+		}
+		close($FA);
+		$nseq++ if ($gid && $needSeq{$gid});
+	}
+	my $assemblies = \%assemblies;
+	$datestring = localtime();
+	printf("[%s] %d contigs indexed; sequence held for %d of %d genomes (the ones carrying captains)\n",
+	       $datestring, scalar keys %contigLength, $nseq, scalar keys %{$assemblyPaths});
 	$datestring = localtime();
 	my $nCap = scalar keys %{$capCoords};
 	usage("\nError: no features with idtag $opts{'idtag'} found in $opts{'bed'}\n") if ($nCap == 0);
@@ -169,10 +206,59 @@ blastn                 $opts{blastopts}\n\n";
 
 	$datestring = localtime();
 	print "[$datestring] tiling chunks around each captain..\n";
+	# ADAPTIVE TILING. Tiling every captain to --length max costs a large premium to serve a small
+	# minority: measured on this corpus, 83% of walks resolve within 50 kb and 91% within 100 kb,
+	# while a full 800 kb tiling is 15x the query volume of a 50 kb one. So start small and extend
+	# ONLY the captains whose walk actually reached the current limit. The answer is identical --
+	# a walk that broke before the limit would not have gone further with more chunks -- and the
+	# cost tracks the elements rather than the worst case.
+	# genome -> path, so the refinement pass can pull a single target contig off disk
+	my %gpath;
+	foreach my $path (keys %{$assemblyPaths}) {
+		my $b = $path; $b =~ s/.*\///; $b =~ s/\.(fna|fa|fasta)(\.gz)?$//;
+		$gpath{$b} = $path;
+	}
+	$opts{'paths'} = \%gpath;
+
 	$opts{'nSteps'} = int($maxElementLength / $opts{'chunk'}) + 1;
-	my ($chunks) = Tile_chunks($capCoords, $assemblies, \%contigLength, $opts{'chunk'}, $maxElementLength, $opts{'separator'});
+	my $kMax  = $opts{'nSteps'};
+	my $kNow  = int($opts{'startradius'} / $opts{'chunk'});
+	$kNow = $kMax if ($kNow > $kMax);
+	my (%chunkAll, %hitAll, %ambAll, $calls);
+	my $open = undef;          # undef on round 1 = all captains
+	my $round = 0;
+	while (1) {
+		$round++;
+		my $kFrom = ($round == 1) ? 0 : int($opts{'startradius'} * ($opts{'growth'} ** ($round - 2)) / $opts{'chunk'});
+		my ($new) = Tile_chunks($capCoords, $assemblies, \%contigLength, $opts{'chunk'}, $maxElementLength, $opts{'separator'}, $kFrom, $kNow, $open);
+		my $nNew = scalar keys %{$new};
+		$datestring = localtime();
+		printf("[%s] round %d: radius %d kb, %d new chunks%s\n", $datestring, $round,
+		       $kNow * $opts{'chunk'} / 1000, $nNew,
+		       (defined $open) ? sprintf(" for %d captains still open", scalar keys %{$open}) : "");
+		last if ($nNew == 0);
+		%{$_} = (%{$_}) for ();   # no-op to keep perlcritic quiet
+		@chunkAll{keys %{$new}} = values %{$new};
+		my ($h, $amb) = Blast_chunks($new, $assemblies, \%opts, $round);
+		foreach my $q (keys %{$h}) { foreach my $c (keys %{$h->{$q}}) { push @{$hitAll{$q}{$c}}, @{$h->{$q}{$c}}; } }
+		@ambAll{keys %{$amb}} = values %{$amb};
+		$opts{'nSteps'} = $kNow;
+		($calls) = Call_breakpoints(\%chunkAll, \%hitAll, $capCoords, \%contigLength, \%opts, $minElementLength, $maxElementLength, \%ambAll, $assemblies);
+		last if ($kNow >= $kMax);
+		# a captain stays OPEN only if its walk reached the tiling limit -- one that broke earlier
+		# has its answer and re-tiling it would change nothing
+		my %still;
+		foreach my $c (@{$calls}) {
+			$still{$c->{'captainID'}} = 1 if ($c->{'warnings'} =~ m/tiling_limit/);
+		}
+		last if (scalar keys %still == 0);
+		$open = \%still;
+		$kNow = int($kNow * $opts{'growth'});
+		$kNow = $kMax if ($kNow > $kMax);
+	}
+	my $chunks = \%chunkAll;
 	my $nChunk = scalar keys %{$chunks};
-	print "[$datestring] $nChunk chunks of $opts{'chunk'}bp from $nCap captains\n";
+	print "[$datestring] $nChunk chunks total of $opts{'chunk'}bp from $nCap captains in $round round(s)\n";
 
 	########################################
 	#### SEARCH ############################
@@ -182,11 +268,6 @@ blastn                 $opts{blastopts}\n\n";
 	# independent queries, so batching costs nothing and saves the per-invocation overhead that
 	# dominates when there are thousands of them.
 
-	$datestring = localtime();
-	print "[$datestring] searching chunks against $opts{'database'}..\n";
-	my ($hits, $ambiguous) = Blast_chunks($chunks, $assemblies, \%opts);
-	my $nHitChunk = scalar keys %{$hits};
-	print "[$datestring] $nHitChunk of $nChunk chunks have at least one passing alignment\n";
 
 	########################################
 	#### WALK OUT TO THE SYNTENY BREAK #####
@@ -197,9 +278,6 @@ blastn                 $opts{blastopts}\n\n";
 	# within --maxjump, are a co-linear run. Where that run STOPS is the breakpoint, and it is a
 	# breakpoint in both genomes at once.
 
-	$datestring = localtime();
-	print "[$datestring] walking co-linear runs to find synteny breakpoints..\n";
-	my ($calls) = Call_breakpoints($chunks, $hits, $capCoords, \%contigLength, \%opts, $minElementLength, $maxElementLength, $ambiguous, $assemblies);
 
 	########################################
 	#### OUTPUT ############################
@@ -235,7 +313,8 @@ sub Parse_captains {
 }
 
 sub Tile_chunks {
-	my ($capCoords, $assemblies, $contigLength, $chunkSize, $maxElementLength, $SEP) = @_;
+	my ($capCoords, $assemblies, $contigLength, $chunkSize, $maxElementLength, $SEP, $kFrom, $kTo, $only) = @_;
+	$kFrom = 0 if (not defined $kFrom);
 	my %chunks;
 	foreach my $captainID (keys %{$capCoords}) {
 		my ($genomeID, $contigID, $capBegin, $capEnd, $capStrand) = @{$capCoords->{$captainID}};
@@ -245,14 +324,15 @@ sub Tile_chunks {
 		# tile LEFT (decreasing coordinate) and RIGHT (increasing) independently, index 0 nearest
 		# the captain. Sides are named by contig orientation, not captain strand, so that a
 		# breakpoint can be reported in plain contig coordinates without a sign convention.
-		my $nSteps = int($maxElementLength / $chunkSize) + 1;
+		next if (defined $only && !exists $only->{$captainID});
+		my $nSteps = (defined $kTo) ? $kTo : int($maxElementLength / $chunkSize) + 1;
 
 		# The captain itself is the anchor: it is what tells us a target genome carries a related
 		# element at all. Tiling only OUTWARD leaves the anchor untested, so a target whose first
 		# outward chunk happens not to align looks like it has no copy when it plainly does.
-		$chunks{"${captainID}|C|0"} = [$captainID, $genomeID, $contigID, $capBegin, $capEnd, 'C', 0];
+		$chunks{"${captainID}|C|0"} = [$captainID, $genomeID, $contigID, $capBegin, $capEnd, 'C', 0] if ($kFrom == 0);
 
-		for (my $k = 0; $k < $nSteps; $k++) {
+		for (my $k = $kFrom; $k < $nSteps; $k++) {
 			my $rEnd   = $capEnd + ($k + 1) * $chunkSize;
 			my $rBegin = $capEnd + $k * $chunkSize + 1;
 			last if ($rBegin > $clen);
@@ -260,7 +340,7 @@ sub Tile_chunks {
 			last if ($rEnd - $rBegin + 1 < 500); # too short to align meaningfully
 			$chunks{"${captainID}|R|${k}"} = [$captainID, $genomeID, $contigID, $rBegin, $rEnd, 'R', $k];
 		}
-		for (my $k = 0; $k < $nSteps; $k++) {
+		for (my $k = $kFrom; $k < $nSteps; $k++) {
 			my $lBegin = $capBegin - ($k + 1) * $chunkSize;
 			my $lEnd   = $capBegin - $k * $chunkSize - 1;
 			last if ($lEnd < 1);
@@ -273,13 +353,14 @@ sub Tile_chunks {
 }
 
 sub Blast_chunks {
-	my ($chunks, $assemblies, $opts) = @_;
+	my ($chunks, $assemblies, $opts, $round) = @_;
+	$round = 1 if (not defined $round);
 	# A chunk that is mostly N is an assembly GAP in the source, and a gap is indistinguishable
 	# from a synteny break if it is simply searched and found to have no hits. Left unhandled it
 	# fabricates boundaries out of missing data. Such chunks are excluded from the search and
 	# recorded, so the walk can stop on them as no-data rather than treating them as a break.
 	my %ambiguous;
-	my $queryFile = "$opts->{'outdir'}/$opts->{'prefix'}.chunks.fna";
+	my $queryFile = "$opts->{'outdir'}/$opts->{'prefix'}.r${round}.chunks.fna";
 	my ($QRY) = Open_FH($queryFile);
 	foreach my $chunkID (nsort keys %{$chunks}) {
 		my (undef, $genomeID, $contigID, $begin, $end) = @{$chunks->{$chunkID}};
@@ -295,7 +376,7 @@ sub Blast_chunks {
 	my $nAmb = scalar keys %ambiguous;
 	print "  $nAmb chunks skipped as assembly gaps (>50% N); they are treated as missing data, not as synteny breaks\n" if ($nAmb > 0);
 
-	my $hitFile = "$opts->{'outdir'}/$opts->{'prefix'}.chunks.blastn";
+	my $hitFile = "$opts->{'outdir'}/$opts->{'prefix'}.r${round}.chunks.blastn";
 	my $cmd = "blastn -query $queryFile -db $opts->{'database'} -num_threads $opts->{'threads'} -outfmt '6 qseqid sseqid pident length qstart qend sstart send evalue bitscore' $opts->{'blastopts'} -perc_identity $opts->{'pid'} > $hitFile";
 	my $rc = system($cmd);
 	usage("\nError: blastn failed (exit $rc). commandline was:\n$cmd\n") if ($rc != 0);
@@ -374,15 +455,32 @@ sub Call_breakpoints {
 			next if (not defined $capChunk);
 			next if (not exists $hits->{$capChunk});
 			next if (not exists $hits->{$capChunk}->{$tContig});
-			# the captain's own alignment is the anchor in TARGET coordinates -- the walk extends
-			# from where the captain landed, so each side starts on a known diagonal rather than
-			# guessing which of several HSPs to believe
-			my ($capHit) = sort {$b->[4] <=> $a->[4]} @{$hits->{$capChunk}->{$tContig}};
-
-			my %res;
-			foreach my $side ('L', 'R') {
-				$res{$side} = Walk_side($bySide{$captainID}{$side}, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $opts->{'nSteps'}, $ambiguous, $capHit, $tGenome, $SEP);
+			# The captain's own alignment anchors the walk in TARGET coordinates. Picking it by
+			# BITSCORE would repeat, at the anchor, exactly the mistake the per-chunk selection
+			# fixes: a captain with paralogues on this contig can anchor the entire walk on the
+			# wrong diagonal, after which everything breaks immediately and the result looks like
+			# appropriate strictness rather than a wrong anchor.
+			#
+			# So try every candidate anchor and keep the one the FLANKING EVIDENCE supports -- the
+			# one yielding the longest co-linear run. Usually there is only one candidate and this
+			# costs nothing.
+			my @capCands = sort {$b->[4] <=> $a->[4]} @{$hits->{$capChunk}->{$tContig}};
+			my ($capHit, %res, $bestRun);
+			foreach my $cand (@capCands) {
+				my %try;
+				foreach my $side ('L', 'R') {
+					$try{$side} = Walk_side($bySide{$captainID}{$side}, $hits, $chunks, $tContig,
+						$chunkSize, $maxJump, $contigLength, $opts->{'nSteps'}, $ambiguous,
+						$cand, $tGenome, $SEP);
+				}
+				my $run = $try{'L'}->{'nColinear'} + $try{'R'}->{'nColinear'};
+				if (not defined $bestRun or $run > $bestRun) {
+					$bestRun = $run;
+					$capHit  = $cand;
+					%res     = %try;
+				}
 			}
+			my $nCapCands = scalar @capCands;
 
 			my $anchor = 1 + $res{'L'}->{'nColinear'} + $res{'R'}->{'nColinear'};
 			next if ($anchor < $minAnchor);
@@ -482,7 +580,9 @@ sub Call_breakpoints {
 			my ($refR, $refRt, $refRlen) = (undef, undef, 0);
 			if ($opts->{'refine'} && $elementCall eq 'DIFFERENT_SITE') {
 				my $srcSeq = $assemblies->{$srcGenome}->{$srcContig};
+				# target sequence is not held in memory; pull just this contig off disk
 				my $tgtSeq = $assemblies->{$tGenome}->{$tContig};
+				$tgtSeq = Load_contig($opts->{'paths'}->{$tGenome}, $tContig) if (not defined $tgtSeq);
 				my $tmp = "$opts->{'outdir'}/$opts->{'prefix'}.$captainID.$tGenome";
 				($refL, $refLt, $refLlen) = Refine_boundary($srcSeq, $srcLeft, $tgtSeq,
 					(defined $tgtLo ? $tgtLo : 0), 'L', $opts->{'refinewin'}, $opts, $tmp)
@@ -515,6 +615,7 @@ sub Call_breakpoints {
 				elsewhereR  => $res{'R'}->{'elsewhereBeyond'},
 				refinedL    => (defined $refL) ? 1 : 0,
 				refinedR    => (defined $refR) ? 1 : 0,
+				capAnchors  => $nCapCands,
 				sideCallL   => $sideCall{'L'},
 				sideCallR   => $sideCall{'R'},
 				siteCall    => $siteCall,
@@ -663,6 +764,26 @@ sub Walk_side {
 	return(\%out);
 }
 
+sub Load_contig {
+	# Read ONE contig out of a FASTA without holding the rest. Used by the refinement pass for
+	# target genomes, whose sequence is deliberately not kept in memory.
+	my ($path, $wantID) = @_;
+	return undef if (not defined $path || ! -s $path);
+	my ($seq, $on) = ("", 0);
+	open(my $FA, '<', $path) or return undef;
+	while (my $line = <$FA>) {
+		chomp $line;
+		if ($line =~ m/^>([^\s]+)/) {
+			last if ($on);
+			$on = ($1 eq $wantID) ? 1 : 0;
+		} elsif ($on) {
+			$seq .= $line;
+		}
+	}
+	close($FA);
+	return ($seq ne "") ? $seq : undef;
+}
+
 sub Refine_boundary {
 	# PASS 2. The chunk walk is a COARSE bracket: it says which chunk the shared block ends in, so
 	# its resolution is --chunk no matter how precisely the HSP inside that chunk is reported. The
@@ -711,10 +832,10 @@ sub Refine_boundary {
 sub Print_stats {
 	my ($calls, $outfile, $minElementLength, $maxElementLength) = @_;
 	my ($OUT) = Open_FH($outfile);
-	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\trefinedL\trefinedR\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\n";
+	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\trefinedL\trefinedR\tcapAnchors\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\n";
 	my %tally;
 	foreach my $c (@{$calls}) {
-		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}), "\n";
+		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}), "\n";
 		$tally{$c->{'elementCall'}}++;
 	}
 	close($OUT);
@@ -778,6 +899,8 @@ sub Opts_check {
 	$opts->{'minflank'} = 10000 if (not defined $opts->{'minflank'});
 	$opts->{'refine'} = 1 if (not defined $opts->{'refine'});
 	$opts->{'refinewin'} = 15000 if (not defined $opts->{'refinewin'});
+	$opts->{'startradius'} = 50000 if (not defined $opts->{'startradius'});
+	$opts->{'growth'} = 4 if (not defined $opts->{'growth'});
 	# megablast, NOT insert's dc-megablast. dc-megablast's discontiguous seeding buys sensitivity
 	# BELOW ~90% identity, which is pointless here because --pid already filters at 90 and relocate
 	# is run within a genus. Measured on an identical query and database: megablast 4s / 16,255 HSPs
