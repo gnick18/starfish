@@ -1,0 +1,597 @@
+#!/usr/bin/env perl
+use warnings;
+use strict;
+use Data::Dumper;
+use File::Basename;
+use Getopt::Long qw(:config auto_abbrev no_ignore_case);
+use Sort::Naturally;
+use FileHandle;
+$|=1;
+# Fishtank lib
+use Fishtank::Utils qw(Commandline_check Add_genome_to_sequence Fasta_hash_many_files Glofish_bed_hash Sort_bed_hash_by_coordinate Open_FH dim_0_hash);
+
+# Default values for flagging possible false positives, users should never have to edit these
+my $maxStarshipLengthFlag = 800000;
+my $minStarshipLengthFlag = 15000;
+
+sub usage {
+	my $message = shift;
+	my $usage = qq/
+usage: starfish relocate [args]
+
+predict element boundaries from shared synteny breakpoints between element copies.
+
+Takes the SAME required input as starfish insert -- a bed of candidate captains --
+so any dataset prepared for insert can be run through relocate with no extra work.
+Where insert needs a genome that LACKS the element (presence\/absence), relocate needs
+a genome that HAS it at a different locus (presence\/presence), and so applies to
+elements with no recognisable empty site.
+
+Required:
+-a, --assembly      FILE   2 column tsv: genomeID, path to assembly FASTA.
+-d, --database      PATH   BLAST database containing all assemblies in --assembly.
+-b, --bed           FILE   BED file with coordinates of candidate captains.
+                           (output by starfish sketch)
+-i, --idtag         STR    string used for candidate captains in tag col of --bed.
+-x, --prefix        STR    prefix for naming all output files.
+-o, --outdir        DIR    output directory.
+
+Required, with defaults:
+-s, --separator     STR    character separating genomeID from featureID.
+                           (default: '_')
+-T, --threads       INT    number of threads for parallel BLASTn search.
+                           (default: 2)
+--chunk             INT    bp per query chunk tiled outward from the captain.
+                           (default: 5000)
+--length            I-I    min-max element length. bounds how far chunks are
+                           tiled from the captain.
+                           (default: 15000-800000)
+--pid               INT    min perc identity of alignments in blastn.
+                           (default: 90)
+--hsp               INT    min alignment length for blastn.
+                           (in bp; default: 1000)
+--maxjump           INT    max bp between where two consecutive chunks land in a
+                           target before the run is no longer co-linear.
+                           (default: 3 x --chunk)
+--minanchor         INT    min consecutive co-linear chunks on the captain side
+                           required before a target is considered to carry a copy.
+                           (default: 2)
+--minflank          INT    bp of co-linear sequence required BEYOND a breakpoint
+                           to call a site SAME_SITE rather than DIFFERENT_SITE.
+                           (default: 10000)
+--blastopts         STR    options to pass to blastn.
+                           (default: '-task dc-megablast -evalue 0.0001
+                           -max_target_seqs 1000000')
+Optional:
+-h, --help                 print more details and exit.
+
+/;
+
+if (not defined $message) {
+		$message = $usage;
+	} else {
+		$message = "$message\nuse -h for more details\n\n" ;
+	}
+	die($message);
+}
+
+main: {
+
+	# parse and check options
+	my %opts;
+	GetOptions(\%opts,
+		'assembly|a=s',
+		'bed|b=s',
+		'idtag|i=s',
+		'prefix|x=s',
+		'outdir|o=s',
+		'chunk=i',
+		'length=s',
+		'pid=i',
+		'hsp=i',
+		'maxjump=i',
+		'minanchor=i',
+		'minflank=i',
+		'separator|s=s',
+		'database|d=s',
+		'blastopts=s',
+		'threads|T=i',
+		'h|help');
+	Opts_check(\%opts);
+
+	# check dependencies
+	my @commandlines = ("blastn");
+	Commandline_check(\@commandlines);
+
+	my ($minElementLength, $maxElementLength) = split/-/, $opts{'length'};
+
+	print "Key parameters:
+--chunk                $opts{'chunk'}
+--length               $opts{'length'}
+--pid                  $opts{'pid'}
+--hsp                  $opts{'hsp'}
+--maxjump              $opts{'maxjump'}
+--minanchor            $opts{'minanchor'}
+--minflank             $opts{'minflank'}
+blastn                 $opts{blastopts}\n\n";
+
+	#######################################
+	#### FORMAT CHECK AND READ IN DATA ####
+	#######################################
+
+	my $datestring = localtime();
+	print "[$datestring] reading in data..\n";
+
+	# same loading path as insert, so the two modules accept an identical --assembly file
+	my ($assemblyPaths) = dim_0_hash($opts{'assembly'}, "\t", "1");
+	foreach my $path (keys %{$assemblyPaths}) {
+		usage("\nError: assembly file $path does not exist or is empty\n") if (! -s $path);
+	}
+	my ($assemblies) = Fasta_hash_many_files($assemblyPaths);
+	($assemblies) = Add_genome_to_sequence($assemblies, $opts{'separator'});
+
+	# contig lengths, needed to tell a real synteny break from running off a contig
+	my %contigLength;
+	foreach my $genomeID (keys %{$assemblies}) {
+		foreach my $contigID (keys %{$assemblies->{$genomeID}}) {
+			$contigLength{$contigID} = length($assemblies->{$genomeID}->{$contigID});
+		}
+	}
+
+	my ($captains) = Glofish_bed_hash($opts{'bed'});
+	my ($capCoords) = Parse_captains($captains, $opts{'idtag'}, $opts{'separator'});
+	$datestring = localtime();
+	my $nCap = scalar keys %{$capCoords};
+	usage("\nError: no features with idtag $opts{'idtag'} found in $opts{'bed'}\n") if ($nCap == 0);
+	print "[$datestring] found $nCap candidate captains with idtag $opts{'idtag'}\n";
+
+	########################################
+	#### TILE CHUNKS OUTWARD FROM CAPTAIN ##
+	########################################
+
+	# We do not know where the element ends -- that is the thing being measured. So tile the
+	# region around each captain into fixed chunks out to --length max in both directions and
+	# let the alignments say where the shared block stops.
+
+	$datestring = localtime();
+	print "[$datestring] tiling chunks around each captain..\n";
+	$opts{'nSteps'} = int($maxElementLength / $opts{'chunk'}) + 1;
+	my ($chunks) = Tile_chunks($capCoords, $assemblies, \%contigLength, $opts{'chunk'}, $maxElementLength, $opts{'separator'});
+	my $nChunk = scalar keys %{$chunks};
+	print "[$datestring] $nChunk chunks of $opts{'chunk'}bp from $nCap captains\n";
+
+	########################################
+	#### SEARCH ############################
+	########################################
+
+	# One batched blastn for every chunk, rather than one search per element. The chunks are
+	# independent queries, so batching costs nothing and saves the per-invocation overhead that
+	# dominates when there are thousands of them.
+
+	$datestring = localtime();
+	print "[$datestring] searching chunks against $opts{'database'}..\n";
+	my ($hits) = Blast_chunks($chunks, $assemblies, \%opts);
+	my $nHitChunk = scalar keys %{$hits};
+	print "[$datestring] $nHitChunk of $nChunk chunks have at least one passing alignment\n";
+
+	########################################
+	#### WALK OUT TO THE SYNTENY BREAK #####
+	########################################
+
+	# For every (captain, target genome) pair, walk outward from the captain through the chunk
+	# series. Consecutive chunks that land on one target contig, in order, in one orientation,
+	# within --maxjump, are a co-linear run. Where that run STOPS is the breakpoint, and it is a
+	# breakpoint in both genomes at once.
+
+	$datestring = localtime();
+	print "[$datestring] walking co-linear runs to find synteny breakpoints..\n";
+	my ($calls) = Call_breakpoints($chunks, $hits, $capCoords, \%contigLength, \%opts, $minElementLength, $maxElementLength);
+
+	########################################
+	#### OUTPUT ############################
+	########################################
+
+	my $statsFile = "$opts{'outdir'}/$opts{'prefix'}.relocate.stats";
+	my $bedFile   = "$opts{'outdir'}/$opts{'prefix'}.relocate.bed";
+	Print_stats($calls, $statsFile, $minElementLength, $maxElementLength);
+	Print_bed($calls, $bedFile, $opts{'separator'});
+
+	$datestring = localtime();
+	print "[$datestring] done\n";
+}
+
+sub Parse_captains {
+	my ($bed, $idtag, $SEP) = @_;
+	# Glofish_bed_hash nests contigID -> regionID -> featureID; a captain can be listed under
+	# more than one regionID (nested elements), but it is one feature and must be tiled once.
+	my %caps;
+	foreach my $contigID (keys %{$bed}) {
+		foreach my $regionID (keys %{$bed->{$contigID}}) {
+			foreach my $featureID (keys %{$bed->{$contigID}->{$regionID}}) {
+				my ($begin, $end, $strand, $tag, $annotation) = @{$bed->{$contigID}->{$regionID}->{$featureID}};
+				next if (not defined $tag);
+				next if ($tag ne $idtag);
+				next if (exists $caps{$featureID});
+				my ($genomeID) = split/\Q$SEP\E/, $contigID;
+				$caps{$featureID} = [$genomeID, $contigID, $begin, $end, $strand];
+			}
+		}
+	}
+	return(\%caps);
+}
+
+sub Tile_chunks {
+	my ($capCoords, $assemblies, $contigLength, $chunkSize, $maxElementLength, $SEP) = @_;
+	my %chunks;
+	foreach my $captainID (keys %{$capCoords}) {
+		my ($genomeID, $contigID, $capBegin, $capEnd, $capStrand) = @{$capCoords->{$captainID}};
+		next if (not exists $assemblies->{$genomeID}->{$contigID});
+		my $clen = $contigLength->{$contigID};
+
+		# tile LEFT (decreasing coordinate) and RIGHT (increasing) independently, index 0 nearest
+		# the captain. Sides are named by contig orientation, not captain strand, so that a
+		# breakpoint can be reported in plain contig coordinates without a sign convention.
+		my $nSteps = int($maxElementLength / $chunkSize) + 1;
+
+		# The captain itself is the anchor: it is what tells us a target genome carries a related
+		# element at all. Tiling only OUTWARD leaves the anchor untested, so a target whose first
+		# outward chunk happens not to align looks like it has no copy when it plainly does.
+		$chunks{"${captainID}|C|0"} = [$captainID, $genomeID, $contigID, $capBegin, $capEnd, 'C', 0];
+
+		for (my $k = 0; $k < $nSteps; $k++) {
+			my $rEnd   = $capEnd + ($k + 1) * $chunkSize;
+			my $rBegin = $capEnd + $k * $chunkSize + 1;
+			last if ($rBegin > $clen);
+			$rEnd = $clen if ($rEnd > $clen);
+			last if ($rEnd - $rBegin + 1 < 500); # too short to align meaningfully
+			$chunks{"${captainID}|R|${k}"} = [$captainID, $genomeID, $contigID, $rBegin, $rEnd, 'R', $k];
+		}
+		for (my $k = 0; $k < $nSteps; $k++) {
+			my $lBegin = $capBegin - ($k + 1) * $chunkSize;
+			my $lEnd   = $capBegin - $k * $chunkSize - 1;
+			last if ($lEnd < 1);
+			$lBegin = 1 if ($lBegin < 1);
+			last if ($lEnd - $lBegin + 1 < 500);
+			$chunks{"${captainID}|L|${k}"} = [$captainID, $genomeID, $contigID, $lBegin, $lEnd, 'L', $k];
+		}
+	}
+	return(\%chunks);
+}
+
+sub Blast_chunks {
+	my ($chunks, $assemblies, $opts) = @_;
+	my $queryFile = "$opts->{'outdir'}/$opts->{'prefix'}.chunks.fna";
+	my ($QRY) = Open_FH($queryFile);
+	foreach my $chunkID (nsort keys %{$chunks}) {
+		my (undef, $genomeID, $contigID, $begin, $end) = @{$chunks->{$chunkID}};
+		my $seq = substr($assemblies->{$genomeID}->{$contigID}, $begin - 1, $end - $begin + 1);
+		print $QRY ">$chunkID\n$seq\n";
+	}
+	close($QRY);
+
+	my $hitFile = "$opts->{'outdir'}/$opts->{'prefix'}.chunks.blastn";
+	my $cmd = "blastn -query $queryFile -db $opts->{'database'} -num_threads $opts->{'threads'} -outfmt '6 qseqid sseqid pident length qstart qend sstart send evalue bitscore' $opts->{'blastopts'} -perc_identity $opts->{'pid'} > $hitFile";
+	my $rc = system($cmd);
+	usage("\nError: blastn failed (exit $rc). commandline was:\n$cmd\n") if ($rc != 0);
+	usage("\nError: blastn produced no output at $hitFile\n") if (! -e $hitFile);
+
+	# keep the single best HSP per (chunk, target contig): the chunk either aligns co-linearly
+	# there or it does not, and multiple HSPs to one contig are the same event.
+	my %best;
+	open(my $IN, '<', $hitFile) or usage("\nError: cannot open $hitFile\n");
+	while (my $line = <$IN>) {
+		chomp $line;
+		my ($qseqid, $sseqid, $pident, $length, $qstart, $qend, $sstart, $send, $evalue, $bitscore) = split/\t/, $line;
+		next if ($length < $opts->{'hsp'});
+		my ($capContig) = $chunks->{$qseqid}->[2];
+		next if ($sseqid eq $capContig); # self contig; the source copy is not evidence of relocation
+		if ((not exists $best{$qseqid}{$sseqid}) || ($bitscore > $best{$qseqid}{$sseqid}->[4])) {
+			my $sStrand = ($sstart <= $send) ? '+' : '-';
+			my ($sLo, $sHi) = ($sstart <= $send) ? ($sstart, $send) : ($send, $sstart);
+			$best{$qseqid}{$sseqid} = [$sLo, $sHi, $sStrand, $pident, $bitscore, $length];
+		}
+	}
+	close($IN);
+	return(\%best);
+}
+
+sub Call_breakpoints {
+	my ($chunks, $hits, $capCoords, $contigLength, $opts, $minElementLength, $maxElementLength) = @_;
+	my $chunkSize = $opts->{'chunk'};
+	my $maxJump   = $opts->{'maxjump'};
+	my $minAnchor = $opts->{'minanchor'};
+	my $minFlank  = $opts->{'minflank'};
+	my $SEP       = $opts->{'separator'};
+
+	# index chunks by captain and side
+	my %bySide;
+	foreach my $chunkID (keys %{$chunks}) {
+		my ($captainID, $genomeID, $contigID, $begin, $end, $side, $k) = @{$chunks->{$chunkID}};
+		$bySide{$captainID}{$side}{$k} = $chunkID;
+	}
+
+	my @calls;
+	foreach my $captainID (nsort keys %bySide) {
+		my ($srcGenome, $srcContig, $capBegin, $capEnd, $capStrand) = @{$capCoords->{$captainID}};
+
+		# which target contigs does this captain's neighbourhood reach at all?
+		my %candidateContig;
+		foreach my $side (keys %{$bySide{$captainID}}) {
+			foreach my $k (keys %{$bySide{$captainID}{$side}}) {
+				my $chunkID = $bySide{$captainID}{$side}{$k};
+				next if (not exists $hits->{$chunkID});
+				foreach my $tContig (keys %{$hits->{$chunkID}}) {
+					$candidateContig{$tContig}++;
+				}
+			}
+		}
+
+		foreach my $tContig (nsort keys %candidateContig) {
+			my ($tGenome) = split/\Q$SEP\E/, $tContig;
+			next if ($tGenome eq $srcGenome); # a second copy in the same genome is a different question
+
+			# the anchor: unless the captain itself aligns here, this target does not carry a
+			# comparable copy and there is nothing to measure. This is the presence/PRESENCE
+			# precondition, and it is a precondition rather than a result -- a target without a
+			# copy is the presence/ABSENCE case that `insert` handles, not a failure here.
+			my $capChunk = $bySide{$captainID}{'C'}{0};
+			next if (not defined $capChunk);
+			next if (not exists $hits->{$capChunk});
+			next if (not exists $hits->{$capChunk}->{$tContig});
+
+			my %res;
+			foreach my $side ('L', 'R') {
+				$res{$side} = Walk_side($bySide{$captainID}{$side}, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $opts->{'nSteps'});
+			}
+
+			my $anchor = 1 + $res{'L'}->{'nColinear'} + $res{'R'}->{'nColinear'};
+			next if ($anchor < $minAnchor);
+
+			# breakpoint in SOURCE coordinates: the far edge of the last co-linear chunk
+			my $srcLeft  = ($res{'L'}->{'nColinear'} > 0) ? $res{'L'}->{'srcEdge'} : $capBegin;
+			my $srcRight = ($res{'R'}->{'nColinear'} > 0) ? $res{'R'}->{'srcEdge'} : $capEnd;
+			my $sharedSpan = $srcRight - $srcLeft + 1;
+
+			# breakpoint in TARGET coordinates
+			my $tgtLo = $res{'L'}->{'tgtEdge'};
+			my $tgtHi = $res{'R'}->{'tgtEdge'};
+			($tgtLo, $tgtHi) = ($tgtHi, $tgtLo) if (defined $tgtLo && defined $tgtHi && $tgtLo > $tgtHi);
+
+			# Does the co-linear run END inside the tiled region, or run off a contig?
+			# Running off a contig is NOT evidence of a shared site -- it is no evidence at all.
+			# A walk can stop for three reasons that must never be collapsed:
+			#   CONTIG_EDGE   the target contig ran out. No data. Not evidence of anything.
+			#   TILING_LIMIT  the co-linear run reached --length max without breaking, so the two
+			#                 genomes are simply syntenic here over a distance longer than any
+			#                 element we are willing to call. A real negative, not a failure.
+			#   a break       synteny stopped inside the window. This is the measurement.
+			my @warn;
+			my %sideCall;
+			foreach my $side ('L', 'R') {
+				my $r = $res{$side};
+				if ($r->{'stopReason'} eq 'contig_edge') {
+					$sideCall{$side} = 'UNSCORABLE';
+					push @warn, "${side}:contig_edge";
+				} elsif ($r->{'stopReason'} eq 'tiling_limit') {
+					$sideCall{$side} = 'CO_LINEAR';
+					push @warn, "${side}:tiling_limit";
+				} elsif ($r->{'nColinear'} == 0) {
+					$sideCall{$side} = 'DIFFERENT_SITE'; # captain aligns, first outward chunk does not
+				} elsif ($r->{'colinearBeyond'} * $chunkSize >= $minFlank) {
+					# synteny continues past the shared block: the two genomes share the flank too,
+					# so this is the same locus, not a relocation
+					$sideCall{$side} = 'SAME_SITE';
+				} else {
+					$sideCall{$side} = 'DIFFERENT_SITE';
+				}
+			}
+
+			# The element boundary is only established when synteny breaks on BOTH sides. One-sided
+			# evidence bounds the element on one end and is reported as such rather than promoted.
+			my $siteCall;
+			if ($sideCall{'L'} eq 'UNSCORABLE' || $sideCall{'R'} eq 'UNSCORABLE') {
+				$siteCall = 'UNSCORABLE';
+			} elsif ($sideCall{'L'} eq 'DIFFERENT_SITE' && $sideCall{'R'} eq 'DIFFERENT_SITE') {
+				$siteCall = 'DIFFERENT_SITE';
+			} elsif ($sideCall{'L'} eq 'CO_LINEAR' && $sideCall{'R'} eq 'CO_LINEAR') {
+				$siteCall = 'CO_LINEAR';
+			} elsif ($sideCall{'L'} eq 'SAME_SITE' || $sideCall{'R'} eq 'SAME_SITE') {
+				$siteCall = 'SAME_SITE';
+			} else {
+				$siteCall = 'ONE_SIDED';
+			}
+
+			# A shared block that is only the captain plus a chunk or two is the captain gene
+			# turning up in a different genomic context -- a real observation about the gene, and
+			# not an element boundary. Roughly half of all captain-bearing loci carry nothing but
+			# the captain, so this population is large and must be named rather than absorbed.
+			my $elementCall = $siteCall;
+			if ($siteCall eq 'DIFFERENT_SITE') {
+				if ($sharedSpan < $minElementLength) {
+					$elementCall = 'CAPTAIN_ONLY';
+					push @warn, "shared_span_below_length_min";
+				} elsif ($sharedSpan > $maxElementLength) {
+					$elementCall = 'OVERLONG';
+					push @warn, "shared_span_above_length_max";
+				}
+			}
+
+			push @calls, {
+				captainID   => $captainID,
+				srcGenome   => $srcGenome,
+				srcContig   => $srcContig,
+				srcBegin    => $srcLeft,
+				srcEnd      => $srcRight,
+				srcStrand   => $capStrand,
+				sharedSpan  => $sharedSpan,
+				tgtGenome   => $tGenome,
+				tgtContig   => $tContig,
+				tgtBegin    => (defined $tgtLo) ? $tgtLo : '.',
+				tgtEnd      => (defined $tgtHi) ? $tgtHi : '.',
+				nColinearL  => $res{'L'}->{'nColinear'},
+				nColinearR  => $res{'R'}->{'nColinear'},
+				beyondL     => $res{'L'}->{'colinearBeyond'},
+				beyondR     => $res{'R'}->{'colinearBeyond'},
+				sideCallL   => $sideCall{'L'},
+				sideCallR   => $sideCall{'R'},
+				siteCall    => $siteCall,
+				elementCall => $elementCall,
+				warnings    => (scalar @warn > 0) ? join(",", @warn) : '.',
+			};
+		}
+	}
+	return(\@calls);
+}
+
+sub Walk_side {
+	# Walk chunks outward from the captain on one side and find where co-linearity with one
+	# target contig stops. Co-linear means: consecutive chunks land on that contig, in consistent
+	# order, in one orientation, with target gaps no larger than --maxjump.
+	my ($sideChunks, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $nSteps) = @_;
+	my %out = (nColinear => 0, colinearBeyond => 0, srcEdge => undef, tgtEdge => undef, stopReason => 'break');
+	return(\%out) if (not defined $sideChunks);
+
+	my @ks = sort {$a <=> $b} keys %{$sideChunks};
+	my ($prevLo, $prevHi, $prevStrand);
+	my $n = 0;
+	my $broke = 0;
+	my $lastK = -1;
+
+	foreach my $k (@ks) {
+		my $chunkID = $sideChunks->{$k};
+		my $h = (exists $hits->{$chunkID}) ? $hits->{$chunkID}->{$tContig} : undef;
+		if (not defined $h) {
+			$broke = 1;
+			last;
+		}
+		my ($sLo, $sHi, $sStrand) = @{$h};
+		if (defined $prevStrand) {
+			if ($sStrand ne $prevStrand) { $broke = 1; last; }
+			my $jump = ($sStrand eq '+') ? $sLo - $prevHi : $prevLo - $sHi;
+			if ($jump > $maxJump || $jump < -$maxJump) { $broke = 1; last; }
+		}
+		($prevLo, $prevHi, $prevStrand) = ($sLo, $sHi, $sStrand);
+		$n++;
+		$lastK = $k;
+		my (undef, undef, undef, $cBegin, $cEnd, $side) = @{$chunks->{$chunkID}};
+		$out{'srcEdge'} = ($side eq 'L') ? $cBegin : $cEnd;
+		$out{'tgtEdge'} = ($sStrand eq '+') ? (($side eq 'L') ? $sLo : $sHi) : (($side eq 'L') ? $sHi : $sLo);
+	}
+
+	$out{'nColinear'} = $n;
+
+	# Why did the walk stop? Tiling stops early on the SOURCE side when the source contig ends,
+	# and stops at --length max otherwise; those are opposite conclusions.
+	if (!$broke && $n > 0 && $lastK == $ks[-1]) {
+		$out{'stopReason'} = (scalar @ks < $nSteps) ? 'contig_edge' : 'tiling_limit';
+	}
+	# the target contig can also end mid-walk, which is a lack of data regardless of the source
+	if ($broke && defined $prevLo && defined $contigLength->{$tContig}) {
+		my $room = ($prevStrand eq '+') ? $contigLength->{$tContig} - $prevHi : $prevLo;
+		$out{'stopReason'} = 'contig_edge' if ($room < $chunkSize);
+	}
+
+	# how much co-linear sequence lies BEYOND the break, i.e. do the two genomes still share
+	# flanking synteny after the shared block ends? Counted as further chunks that remain
+	# co-linear past the first gap.
+	# How much co-linear sequence lies BEYOND the break -- i.e. do the two genomes still share
+	# flanking synteny once the shared block has ended? If they do, this is one locus seen twice,
+	# not one element in two places.
+	#
+	# The diagonal is anchored on the END OF THE RUN and held fixed. Walking the anchor forward
+	# chunk by chunk would let it drift, so a series of small hops could accumulate into an
+	# arbitrarily large displacement while every individual step looked co-linear.
+	if ($broke && defined $prevStrand) {
+		my $beyond = 0;
+		foreach my $k (@ks) {
+			next if ($k <= $lastK);
+			my $chunkID = $sideChunks->{$k};
+			my $h = (exists $hits->{$chunkID}) ? $hits->{$chunkID}->{$tContig} : undef;
+			next if (not defined $h);
+			my ($sLo, $sHi, $sStrand) = @{$h};
+			next if ($sStrand ne $prevStrand);
+			# where this chunk SHOULD land if synteny simply continued
+			my $steps = $k - $lastK;
+			my $expected = ($prevStrand eq '+') ? $prevHi + ($steps - 1) * $chunkSize
+			                                    : $prevLo - ($steps - 1) * $chunkSize;
+			my $observed = ($prevStrand eq '+') ? $sLo : $sHi;
+			$beyond++ if (abs($observed - $expected) <= $maxJump);
+		}
+		$out{'colinearBeyond'} = $beyond;
+	}
+
+	return(\%out);
+}
+
+sub Print_stats {
+	my ($calls, $outfile, $minElementLength, $maxElementLength) = @_;
+	my ($OUT) = Open_FH($outfile);
+	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\tsideCallL\tsideCallR\tsiteCall\telementCall\twarnings\n";
+	my %tally;
+	foreach my $c (@{$calls}) {
+		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'warnings'}), "\n";
+		$tally{$c->{'elementCall'}}++;
+	}
+	close($OUT);
+	my $n = scalar @{$calls};
+	print "\n$n (captain, target genome) comparisons written to $outfile\n";
+	foreach my $call (sort keys %tally) {
+		printf("  %-16s %d\n", $call, $tally{$call});
+	}
+	print "  (UNSCORABLE is not a negative result: it means the comparison could not be made,\n   usually because a contig ended before synteny broke.)\n";
+}
+
+sub Print_bed {
+	my ($calls, $outfile, $SEP) = @_;
+	my ($OUT) = Open_FH($outfile);
+	# one boundary per captain, taken as the most common breakpoint across all targets that
+	# support a DIFFERENT_SITE call. Consensus across independent copies is the whole point:
+	# a boundary seen once is an alignment, a boundary seen in three unrelated genomes is a
+	# property of the element.
+	my (%votesL, %votesR, %meta);
+	foreach my $c (@{$calls}) {
+		next if ($c->{'elementCall'} ne 'DIFFERENT_SITE');
+		$votesL{$c->{'captainID'}}{$c->{'srcBegin'}}++;
+		$votesR{$c->{'captainID'}}{$c->{'srcEnd'}}++;
+		$meta{$c->{'captainID'}} = [$c->{'srcContig'}, $c->{'srcStrand'}];
+	}
+	my $n = 0;
+	foreach my $captainID (nsort keys %meta) {
+		my ($contigID, $strand) = @{$meta{$captainID}};
+		my ($begin) = sort {$votesL{$captainID}{$b} <=> $votesL{$captainID}{$a} || $a <=> $b} keys %{$votesL{$captainID}};
+		my ($end)   = sort {$votesR{$captainID}{$b} <=> $votesR{$captainID}{$a} || $b <=> $a} keys %{$votesR{$captainID}};
+		my $support = $votesL{$captainID}{$begin};
+		my $regionID = "${captainID}|relocate";
+		print $OUT join("\t", $contigID, $begin, $end, $captainID, 'relocate', $strand, $regionID, "SUPPORT=${support};"), "\n";
+		$n++;
+	}
+	close($OUT);
+	print "$n consensus element boundaries written to $outfile\n";
+}
+
+sub Opts_check {
+	my ($opts) = @_;
+	usage() if (exists $opts->{'h'});
+	usage("\nError: please provide a file to --assembly\n") if (not defined $opts->{'assembly'});
+	usage("\nError: the file provided to --assembly does not exist\n") if (! -f $opts->{'assembly'});
+	usage("\nError: please provide a path to --database\n") if (not defined $opts->{'database'});
+	usage("\nError: please provide a file to --bed\n") if (not defined $opts->{'bed'});
+	usage("\nError: the file provided to --bed does not exist\n") if (! -f $opts->{'bed'});
+	usage("\nError: please provide a string to --idtag\n") if (not defined $opts->{'idtag'});
+	usage("\nError: please provide a string to --prefix\n") if (not defined $opts->{'prefix'});
+	usage("\nError: please provide a directory to --outdir\n") if (not defined $opts->{'outdir'});
+	usage("\nError: the directory provided to --outdir does not exist\n") if (! -d $opts->{'outdir'});
+	$opts->{'separator'} = '_' if (not defined $opts->{'separator'});
+	$opts->{'threads'} = 2 if (not defined $opts->{'threads'});
+	$opts->{'chunk'} = 5000 if (not defined $opts->{'chunk'});
+	$opts->{'length'} = '15000-800000' if (not defined $opts->{'length'});
+	$opts->{'pid'} = 90 if (not defined $opts->{'pid'});
+	$opts->{'hsp'} = 1000 if (not defined $opts->{'hsp'});
+	$opts->{'maxjump'} = 3 * $opts->{'chunk'} if (not defined $opts->{'maxjump'});
+	$opts->{'minanchor'} = 2 if (not defined $opts->{'minanchor'});
+	$opts->{'minflank'} = 10000 if (not defined $opts->{'minflank'});
+	$opts->{'blastopts'} = '-task dc-megablast -evalue 0.0001 -max_target_seqs 1000000' if (not defined $opts->{'blastopts'});
+	usage("\nError: --length must be formatted as <int>-<int>\n") if ($opts->{'length'} !~ m/^\d+-\d+$/);
+	usage("\nError: --hsp must be at least as long as --chunk is short; --hsp cannot exceed --chunk\n") if ($opts->{'hsp'} > $opts->{'chunk'});
+	usage("\nError: the separator cannot be a character found in a genomeID\n") if ($opts->{'separator'} eq ':');
+}
