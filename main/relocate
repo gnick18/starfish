@@ -78,6 +78,12 @@ Optional:
                            (default: 50000)
 --growth            INT    factor the radius grows by each round.
                            (default: 4)
+--maxgapchunks      INT    consecutive non-matching chunks the walk tolerates
+                           before calling the run over. two copies of one
+                           element differ internally -- that is cargo -- so
+                           breaking at the FIRST gap reports a cargo junction
+                           as the element edge.
+                           (default: 2)
 --samegenome               also compare a captain against copies in its OWN
                            genome. valid presence\/presence evidence on an
                            identical host background, but tandem and nested
@@ -119,6 +125,7 @@ main: {
 		'refinewin=i',
 		'startradius=i',
 		'growth=i',
+		'maxgapchunks=i',
 		'threads|T=i',
 		'h|help');
 	Opts_check(\%opts);
@@ -483,7 +490,7 @@ sub Call_breakpoints {
 				foreach my $side ('L', 'R') {
 					$try{$side} = Walk_side($bySide{$captainID}{$side}, $hits, $chunks, $tContig,
 						$chunkSize, $maxJump, $contigLength, $opts->{'nSteps'}, $ambiguous,
-						$cand, $tGenome, $SEP);
+						$cand, $tGenome, $SEP, $opts->{'maxgapchunks'});
 				}
 				my $run = $try{'L'}->{'nColinear'} + $try{'R'}->{'nColinear'};
 				if (not defined $bestRun or $run > $bestRun) {
@@ -645,7 +652,8 @@ sub Walk_side {
 	# Walk chunks outward from the captain on one side and find where co-linearity with one
 	# target contig stops. Co-linear means: consecutive chunks land on that contig, in consistent
 	# order, in one orientation, with target gaps no larger than --maxjump.
-	my ($sideChunks, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $nSteps, $ambiguous, $capHit, $tGenome, $SEP) = @_;
+	my ($sideChunks, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $nSteps, $ambiguous, $capHit, $tGenome, $SEP, $maxGapChunks) = @_;
+	$maxGapChunks = 0 if (not defined $maxGapChunks);
 	my %out = (nColinear => 0, colinearBeyond => 0, elsewhereBeyond => 0, absentBeyond => 0,
 	           srcEdge => undef, tgtEdge => undef, stopReason => 'break');
 	return(\%out) if (not defined $sideChunks);
@@ -656,6 +664,7 @@ sub Walk_side {
 	my $n = 0;
 	my $broke = 0;
 	my $hitGap = 0;
+	my $gapRun = 0;
 	my $lastK = -1;
 
 	foreach my $k (@ks) {
@@ -666,8 +675,17 @@ sub Walk_side {
 		}
 		my $cands = (exists $hits->{$chunkID}) ? $hits->{$chunkID}->{$tContig} : undef;
 		if (not defined $cands) {
-			$broke = 1;
-			last;
+			# TOLERATE A SHORT GAP. Two copies of one element differ INTERNALLY -- that is cargo,
+			# and it is the phenomenon under study. Breaking at the first missing chunk stops the
+			# walk at a cargo difference and reports it as the element edge.
+			#
+			# Observed directly on the oryzae fixture, for a captain whose true edge is at chunk 15:
+			#     ##############.#.......
+			# The walk stopped at 14 on a ONE-CHUNK gap while chunk 15 -- the true edge -- is
+			# shared. Sharing that RESUMES is interior; sharing that stops for good is the edge.
+			$gapRun++;
+			if ($gapRun > $maxGapChunks) { $broke = 1; last; }
+			next;
 		}
 		# choose the HSP that CONTINUES the walk, not the highest-scoring one. Same strand as the
 		# run so far, and the smallest gap from where the previous chunk ended.
@@ -688,6 +706,7 @@ sub Walk_side {
 		}
 		my ($sLo, $sHi, $sStrand) = @{$h};
 		($prevLo, $prevHi, $prevStrand) = ($sLo, $sHi, $sStrand);
+		$gapRun = 0;
 		$n++;
 		$lastK = $k;
 		my (undef, undef, undef, $cBegin, $cEnd, $side) = @{$chunks->{$chunkID}};
@@ -913,6 +932,7 @@ sub Opts_check {
 	$opts->{'refinewin'} = 15000 if (not defined $opts->{'refinewin'});
 	$opts->{'startradius'} = 50000 if (not defined $opts->{'startradius'});
 	$opts->{'growth'} = 4 if (not defined $opts->{'growth'});
+	$opts->{'maxgapchunks'} = 2 if (not defined $opts->{'maxgapchunks'});
 	# megablast, NOT insert's dc-megablast. dc-megablast's discontiguous seeding buys sensitivity
 	# BELOW ~90% identity, which is pointless here because --pid already filters at 90 and relocate
 	# is run within a genus. Measured on an identical query and database: megablast 4s / 16,255 HSPs

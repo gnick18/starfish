@@ -41,6 +41,10 @@ def main():
                     help="bp tolerance when matching a relocate captain to a StarBase captain")
     ap.add_argument("--calls", default="DIFFERENT_SITE,DIFFERENT_SITE_WEAK",
                     help="which elementCall values count as a boundary")
+    ap.add_argument("--maxlen", type=int, default=800000,
+                    help="the --length ceiling relocate was RUN with. StarBase elements above it "
+                         "are uncallable BY CONSTRUCTION and are reported separately rather than "
+                         "counted as inaccuracy")
     a = ap.parse_args()
     want = set(a.calls.split(","))
 
@@ -118,12 +122,62 @@ def main():
     lo = [m[1] and int(m[1]["srcBegin"]) - m[0]["eb"] for m in matched]
     hi = [int(m[1]["srcEnd"]) - m[0]["ee"] for m in matched]
     tot = [abs(x) + abs(y) for x, y in zip(lo, hi)]
-    print(f"\n=== ACCURACY (bp; positive = relocate placed the edge OUTSIDE StarBase's) ===")
-    for lab, xs in (("lower edge", lo), ("upper edge", hi)):
-        print(f"  {lab:12} median {st.median(xs):>+9,.0f}   mean {st.mean(xs):>+9,.0f}   "
-              f"|err|<5kb {sum(1 for v in xs if abs(v) < 5000)}/{len(xs)}")
-    print(f"  {'TOTAL |err|':12} median {st.median(tot):>9,.0f}   "
-          f"<10kb {sum(1 for v in tot if v < 10000)}/{len(tot)}")
+    # Elements larger than the --length ceiling could not be called at their true size no matter
+    # how well the method works. Counting them as inaccuracy measures the parameter, not the tool.
+    callable_ = [m for m in matched if (m[0]["ee"] - m[0]["eb"] + 1) <= a.maxlen]
+    over = len(matched) - len(callable_)
+    if over:
+        print(f"\n  {over} of {len(matched)} matched elements EXCEED the --length ceiling "
+              f"({a.maxlen:,} bp)\n  and are excluded from accuracy: uncallable by construction, "
+              f"not a boundary error.")
+
+    def stats(ms, label):
+        if not ms:
+            return
+        # SCORE ONLY MEASURED EDGES. Where a walk found no co-linear chunk, relocate falls back to
+        # the captain's own coordinate -- and the captain sits AT an element edge by construction
+        # (measured here: capPos 0.90-0.96 or 0.01-0.04, i.e. always at one end). So an unmeasured
+        # edge scores as near-perfect for a reason that has nothing to do with boundary detection.
+        # Including them measures where the captain is, not what the method found.
+        l = [int(m[1]["srcBegin"]) - m[0]["eb"] for m in ms if m[1].get("measuredL") == "1"]
+        h = [int(m[1]["srcEnd"]) - m[0]["ee"] for m in ms if m[1].get("measuredR") == "1"]
+        both = [m for m in ms if m[1].get("measuredL") == "1" and m[1].get("measuredR") == "1"]
+        t = [abs(int(m[1]["srcBegin"]) - m[0]["eb"]) + abs(int(m[1]["srcEnd"]) - m[0]["ee"])
+             for m in both]
+        nun = len(ms) - len(both)
+        if nun:
+            print(f"\n  {nun} of {len(ms)} matched calls have an UNMEASURED edge (captain-floor "
+                  f"fallback)\n  and are excluded from the two-edge total.")
+        if not l or not h or not t:
+            print(f"\n=== ACCURACY {label}: no fully-measured calls to score ===")
+            return
+        print(f"\n=== ACCURACY {label} -- MEASURED EDGES ONLY (positive = OUTSIDE StarBase's) ===")
+        for lab, xs in (("lower edge", l), ("upper edge", h)):
+            print(f"  {lab:12} median {st.median(xs):>+9,.0f}   mean {st.mean(xs):>+9,.0f}   "
+                  f"|err|<5kb {sum(1 for v in xs if abs(v) < 5000)}/{len(xs)}")
+        print(f"  {'TOTAL |err|':12} median {st.median(t):>9,.0f}   mean {st.mean(t):>9,.0f}   "
+              f"<10kb {sum(1 for v in t if v < 10000)}/{len(t)}")
+        if len(t) > 2 and st.mean(t) > 3 * st.median(t):
+            print("  NOTE mean >> median: the error is concentrated in a few cases rather than "
+                  "spread.\n       Report the median WITH the failure class named -- a caller that "
+                  "is accurate on most\n       elements and fails on one size class is a different "
+                  "object from a uniformly poor one.")
+
+    stats(callable_, "(within the length ceiling)")
+
+    # break down by element size, so a failure CLASS can be named rather than averaged away
+    bands = [(0, 30000, "<30kb"), (30000, 100000, "30-100kb"),
+             (100000, 300000, "100-300kb"), (300000, 10**9, ">300kb")]
+    print(f"\n=== ACCURACY BY ELEMENT SIZE ===\n  {'band':12}{'n':>4}{'median |err|':>14}"
+          f"{'<10kb':>8}")
+    for b0, b1, lab in bands:
+        ms = [m for m in matched if b0 <= (m[0]["ee"] - m[0]["eb"] + 1) < b1]
+        if not ms:
+            continue
+        t = [abs(int(m[1]["srcBegin"]) - m[0]["eb"]) + abs(int(m[1]["srcEnd"]) - m[0]["ee"])
+             for m in ms]
+        print(f"  {lab:12}{len(ms):>4}{st.median(t):>14,.0f}"
+              f"{sum(1 for v in t if v < 10000):>5}/{len(t)}")
     rs = [int(m[1]["srcEnd"]) - int(m[1]["srcBegin"]) + 1 for m in matched]
     ds = [m[0]["ee"] - m[0]["eb"] + 1 for m in matched]
     print(f"\n  median span  relocate {st.median(rs):>9,.0f} bp   StarBase {st.median(ds):>9,.0f} bp")
