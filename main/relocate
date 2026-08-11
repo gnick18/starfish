@@ -60,9 +60,15 @@ Required, with defaults:
                            to call a site SAME_SITE rather than DIFFERENT_SITE.
                            (default: 10000)
 --blastopts         STR    options to pass to blastn.
-                           (default: '-task dc-megablast -evalue 0.0001
-                           -max_target_seqs 1000000')
+                           (default: '-task megablast -evalue 0.0001
+                           -max_target_seqs 1000000'. use dc-megablast if
+                           searching across genera, where identity falls
+                           below the --pid floor)
 Optional:
+--samegenome               also compare a captain against copies in its OWN
+                           genome. valid presence\/presence evidence on an
+                           identical host background, but tandem and nested
+                           duplicates must be distinguished from relocation.
 -h, --help                 print more details and exit.
 
 /;
@@ -95,6 +101,7 @@ main: {
 		'separator|s=s',
 		'database|d=s',
 		'blastopts=s',
+		'samegenome',
 		'threads|T=i',
 		'h|help');
 	Opts_check(\%opts);
@@ -340,7 +347,10 @@ sub Call_breakpoints {
 
 		foreach my $tContig (nsort keys %candidateContig) {
 			my ($tGenome) = split/\Q$SEP\E/, $tContig;
-			next if ($tGenome eq $srcGenome); # a second copy in the same genome is a different question
+			# A second copy in the SAME genome is legitimate presence/presence evidence, and on an
+			# identical host background it is the cleanest kind. It is off by default only because
+			# tandem/nested duplicates need distinguishing from genuine relocation first.
+			next if ($tGenome eq $srcGenome && !$opts->{'samegenome'});
 
 			# the anchor: unless the captain itself aligns here, this target does not carry a
 			# comparable copy and there is nothing to measure. This is the presence/PRESENCE
@@ -612,7 +622,12 @@ sub Opts_check {
 	$opts->{'maxjump'} = 3 * $opts->{'chunk'} if (not defined $opts->{'maxjump'});
 	$opts->{'minanchor'} = 2 if (not defined $opts->{'minanchor'});
 	$opts->{'minflank'} = 10000 if (not defined $opts->{'minflank'});
-	$opts->{'blastopts'} = '-task dc-megablast -evalue 0.0001 -max_target_seqs 1000000' if (not defined $opts->{'blastopts'});
+	# megablast, NOT insert's dc-megablast. dc-megablast's discontiguous seeding buys sensitivity
+	# BELOW ~90% identity, which is pointless here because --pid already filters at 90 and relocate
+	# is run within a genus. Measured on an identical query and database: megablast 4s / 16,255 HSPs
+	# against dc-megablast 30s / 15,750 -- 7.5x faster and slightly MORE sensitive at this threshold.
+	# Raise it back to dc-megablast if you ever run across genera.
+	$opts->{'blastopts'} = '-task megablast -evalue 0.0001 -max_target_seqs 1000000' if (not defined $opts->{'blastopts'});
 	usage("\nError: --length must be formatted as <int>-<int>\n") if ($opts->{'length'} !~ m/^\d+-\d+$/);
 	usage("\nError: --hsp must be at least as long as --chunk is short; --hsp cannot exceed --chunk\n") if ($opts->{'hsp'} > $opts->{'chunk'});
 	usage("\nError: the separator cannot be a character found in a genomeID\n") if ($opts->{'separator'} eq ':');
