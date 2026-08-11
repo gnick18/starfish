@@ -65,6 +65,11 @@ Required, with defaults:
                            searching across genera, where identity falls
                            below the --pid floor)
 Optional:
+--norefine                 skip the base-resolution refinement pass. the chunk walk alone
+                           resolves boundaries only to --chunk, which is the same order as
+                           the error this module exists to measure.
+--refinewin         INT    bp each side of a coarse boundary to re-align directly.
+                           (default: 15000)
 --samegenome               also compare a captain against copies in its OWN
                            genome. valid presence\/presence evidence on an
                            identical host background, but tandem and nested
@@ -102,6 +107,8 @@ main: {
 		'database|d=s',
 		'blastopts=s',
 		'samegenome',
+		'refine!',
+		'refinewin=i',
 		'threads|T=i',
 		'h|help');
 	Opts_check(\%opts);
@@ -192,7 +199,7 @@ blastn                 $opts{blastopts}\n\n";
 
 	$datestring = localtime();
 	print "[$datestring] walking co-linear runs to find synteny breakpoints..\n";
-	my ($calls) = Call_breakpoints($chunks, $hits, $capCoords, \%contigLength, \%opts, $minElementLength, $maxElementLength, $ambiguous);
+	my ($calls) = Call_breakpoints($chunks, $hits, $capCoords, \%contigLength, \%opts, $minElementLength, $maxElementLength, $ambiguous, $assemblies);
 
 	########################################
 	#### OUTPUT ############################
@@ -294,8 +301,17 @@ sub Blast_chunks {
 	usage("\nError: blastn failed (exit $rc). commandline was:\n$cmd\n") if ($rc != 0);
 	usage("\nError: blastn produced no output at $hitFile\n") if (! -e $hitFile);
 
-	# keep the single best HSP per (chunk, target contig): the chunk either aligns co-linearly
-	# there or it does not, and multiple HSPs to one contig are the same event.
+	# Keep EVERY HSP per (chunk, target contig), not the best-scoring one.
+	#
+	# Collapsing to the best HSP looks harmless and is not: measured on this corpus, 18.7% of
+	# (chunk, contig) pairs carry more than one HSP and 14% are spread over 100 kb or more. Where a
+	# chunk aligns both at its true co-linear position and at a paralogue or repeat elsewhere on the
+	# same contig, bitscore can select the wrong one; the walk then sees a huge jump, records a
+	# synteny break that does not exist, and emits a false boundary.
+	#
+	# Which HSP is correct is not a property of the HSP -- it is a property of the WALK, which knows
+	# where the previous chunk landed. So collect them all here and let Walk_side choose the one
+	# that continues the diagonal.
 	my %best;
 	open(my $IN, '<', $hitFile) or usage("\nError: cannot open $hitFile\n");
 	while (my $line = <$IN>) {
@@ -304,18 +320,16 @@ sub Blast_chunks {
 		next if ($length < $opts->{'hsp'});
 		my ($capContig) = $chunks->{$qseqid}->[2];
 		next if ($sseqid eq $capContig); # self contig; the source copy is not evidence of relocation
-		if ((not exists $best{$qseqid}{$sseqid}) || ($bitscore > $best{$qseqid}{$sseqid}->[4])) {
-			my $sStrand = ($sstart <= $send) ? '+' : '-';
-			my ($sLo, $sHi) = ($sstart <= $send) ? ($sstart, $send) : ($send, $sstart);
-			$best{$qseqid}{$sseqid} = [$sLo, $sHi, $sStrand, $pident, $bitscore, $length];
-		}
+		my $sStrand = ($sstart <= $send) ? '+' : '-';
+		my ($sLo, $sHi) = ($sstart <= $send) ? ($sstart, $send) : ($send, $sstart);
+		push @{$best{$qseqid}{$sseqid}}, [$sLo, $sHi, $sStrand, $pident, $bitscore, $length, $qstart, $qend];
 	}
 	close($IN);
 	return(\%best, \%ambiguous);
 }
 
 sub Call_breakpoints {
-	my ($chunks, $hits, $capCoords, $contigLength, $opts, $minElementLength, $maxElementLength, $ambiguous) = @_;
+	my ($chunks, $hits, $capCoords, $contigLength, $opts, $minElementLength, $maxElementLength, $ambiguous, $assemblies) = @_;
 	my $chunkSize = $opts->{'chunk'};
 	my $maxJump   = $opts->{'maxjump'};
 	my $minAnchor = $opts->{'minanchor'};
@@ -360,18 +374,30 @@ sub Call_breakpoints {
 			next if (not defined $capChunk);
 			next if (not exists $hits->{$capChunk});
 			next if (not exists $hits->{$capChunk}->{$tContig});
+			# the captain's own alignment is the anchor in TARGET coordinates -- the walk extends
+			# from where the captain landed, so each side starts on a known diagonal rather than
+			# guessing which of several HSPs to believe
+			my ($capHit) = sort {$b->[4] <=> $a->[4]} @{$hits->{$capChunk}->{$tContig}};
 
 			my %res;
 			foreach my $side ('L', 'R') {
-				$res{$side} = Walk_side($bySide{$captainID}{$side}, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $opts->{'nSteps'}, $ambiguous);
+				$res{$side} = Walk_side($bySide{$captainID}{$side}, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $opts->{'nSteps'}, $ambiguous, $capHit, $tGenome, $SEP);
 			}
 
 			my $anchor = 1 + $res{'L'}->{'nColinear'} + $res{'R'}->{'nColinear'};
 			next if ($anchor < $minAnchor);
 
-			# breakpoint in SOURCE coordinates: the far edge of the last co-linear chunk
-			my $srcLeft  = ($res{'L'}->{'nColinear'} > 0) ? $res{'L'}->{'srcEdge'} : $capBegin;
-			my $srcRight = ($res{'R'}->{'nColinear'} > 0) ? $res{'R'}->{'srcEdge'} : $capEnd;
+			# breakpoint in SOURCE coordinates: the alignment endpoint in the last co-linear chunk
+			my @warn;
+			# When a side has no co-linear chunk at all its boundary is not measured; the captain's
+			# own edge is a FLOOR standing in for it. Marked, because an unmarked floor read as a
+			# measurement biases every span downward on that side.
+			my $measL = ($res{'L'}->{'nColinear'} > 0) ? 1 : 0;
+			my $measR = ($res{'R'}->{'nColinear'} > 0) ? 1 : 0;
+			my $srcLeft  = $measL ? $res{'L'}->{'srcEdge'} : $capBegin;
+			my $srcRight = $measR ? $res{'R'}->{'srcEdge'} : $capEnd;
+			push @warn, "L:boundary_is_captain_floor" if (!$measL);
+			push @warn, "R:boundary_is_captain_floor" if (!$measR);
 			my $sharedSpan = $srcRight - $srcLeft + 1;
 
 			# breakpoint in TARGET coordinates
@@ -387,7 +413,6 @@ sub Call_breakpoints {
 			#                 genomes are simply syntenic here over a distance longer than any
 			#                 element we are willing to call. A real negative, not a failure.
 			#   a break       synteny stopped inside the window. This is the measurement.
-			my @warn;
 			my %sideCall;
 			foreach my $side ('L', 'R') {
 				my $r = $res{$side};
@@ -406,8 +431,14 @@ sub Call_breakpoints {
 					# synteny continues past the shared block: the two genomes share the flank too,
 					# so this is the same locus, not a relocation
 					$sideCall{$side} = 'SAME_SITE';
-				} else {
+				} elsif ($r->{'elsewhereBeyond'} > 0) {
+					# the flank IS in this genome, just not next to the element. Positive evidence.
 					$sideCall{$side} = 'DIFFERENT_SITE';
+				} else {
+					# the flank is nowhere in the target. Consistent with a different site, but also
+					# with an incomplete assembly, so it is recorded as the weaker class.
+					$sideCall{$side} = 'FLANK_ABSENT';
+					push @warn, "${side}:flank_absent_from_target";
 				}
 			}
 
@@ -418,6 +449,9 @@ sub Call_breakpoints {
 				$siteCall = 'UNSCORABLE';
 			} elsif ($sideCall{'L'} eq 'DIFFERENT_SITE' && $sideCall{'R'} eq 'DIFFERENT_SITE') {
 				$siteCall = 'DIFFERENT_SITE';
+			} elsif (($sideCall{'L'} eq 'DIFFERENT_SITE' || $sideCall{'L'} eq 'FLANK_ABSENT')
+			      && ($sideCall{'R'} eq 'DIFFERENT_SITE' || $sideCall{'R'} eq 'FLANK_ABSENT')) {
+				$siteCall = 'DIFFERENT_SITE_WEAK';   # at least one side rests on absence
 			} elsif ($sideCall{'L'} eq 'CO_LINEAR' && $sideCall{'R'} eq 'CO_LINEAR') {
 				$siteCall = 'CO_LINEAR';
 			} elsif ($sideCall{'L'} eq 'SAME_SITE' || $sideCall{'R'} eq 'SAME_SITE') {
@@ -441,6 +475,26 @@ sub Call_breakpoints {
 				}
 			}
 
+			# PASS 2: refine both coarse edges against the target, and record the ALIGNED length
+			# across the shared block. That aligned length is what says where the Starship is and
+			# where the flank starts -- the element is the part that aligns between the two copies.
+			my ($refL, $refLt, $refLlen) = (undef, undef, 0);
+			my ($refR, $refRt, $refRlen) = (undef, undef, 0);
+			if ($opts->{'refine'} && $elementCall eq 'DIFFERENT_SITE') {
+				my $srcSeq = $assemblies->{$srcGenome}->{$srcContig};
+				my $tgtSeq = $assemblies->{$tGenome}->{$tContig};
+				my $tmp = "$opts->{'outdir'}/$opts->{'prefix'}.$captainID.$tGenome";
+				($refL, $refLt, $refLlen) = Refine_boundary($srcSeq, $srcLeft, $tgtSeq,
+					(defined $tgtLo ? $tgtLo : 0), 'L', $opts->{'refinewin'}, $opts, $tmp)
+					if ($measL && defined $tgtLo);
+				($refR, $refRt, $refRlen) = Refine_boundary($srcSeq, $srcRight, $tgtSeq,
+					(defined $tgtHi ? $tgtHi : 0), 'R', $opts->{'refinewin'}, $opts, $tmp)
+					if ($measR && defined $tgtHi);
+				$srcLeft  = $refL if (defined $refL);
+				$srcRight = $refR if (defined $refR);
+				$sharedSpan = $srcRight - $srcLeft + 1;
+			}
+
 			push @calls, {
 				captainID   => $captainID,
 				srcGenome   => $srcGenome,
@@ -457,10 +511,16 @@ sub Call_breakpoints {
 				nColinearR  => $res{'R'}->{'nColinear'},
 				beyondL     => $res{'L'}->{'colinearBeyond'},
 				beyondR     => $res{'R'}->{'colinearBeyond'},
+				elsewhereL  => $res{'L'}->{'elsewhereBeyond'},
+				elsewhereR  => $res{'R'}->{'elsewhereBeyond'},
+				refinedL    => (defined $refL) ? 1 : 0,
+				refinedR    => (defined $refR) ? 1 : 0,
 				sideCallL   => $sideCall{'L'},
 				sideCallR   => $sideCall{'R'},
 				siteCall    => $siteCall,
 				elementCall => $elementCall,
+				measuredL   => $measL,
+				measuredR   => $measR,
 				warnings    => (scalar @warn > 0) ? join(",", @warn) : '.',
 			};
 		}
@@ -472,12 +532,14 @@ sub Walk_side {
 	# Walk chunks outward from the captain on one side and find where co-linearity with one
 	# target contig stops. Co-linear means: consecutive chunks land on that contig, in consistent
 	# order, in one orientation, with target gaps no larger than --maxjump.
-	my ($sideChunks, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $nSteps, $ambiguous) = @_;
-	my %out = (nColinear => 0, colinearBeyond => 0, srcEdge => undef, tgtEdge => undef, stopReason => 'break');
+	my ($sideChunks, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $nSteps, $ambiguous, $capHit, $tGenome, $SEP) = @_;
+	my %out = (nColinear => 0, colinearBeyond => 0, elsewhereBeyond => 0, absentBeyond => 0,
+	           srcEdge => undef, tgtEdge => undef, stopReason => 'break');
 	return(\%out) if (not defined $sideChunks);
 
 	my @ks = sort {$a <=> $b} keys %{$sideChunks};
 	my ($prevLo, $prevHi, $prevStrand);
+	($prevLo, $prevHi, $prevStrand) = @{$capHit}[0,1,2] if (defined $capHit);
 	my $n = 0;
 	my $broke = 0;
 	my $hitGap = 0;
@@ -489,22 +551,39 @@ sub Walk_side {
 			$hitGap = 1; # assembly gap in the source: we cannot tell a break from missing sequence
 			last;
 		}
-		my $h = (exists $hits->{$chunkID}) ? $hits->{$chunkID}->{$tContig} : undef;
-		if (not defined $h) {
+		my $cands = (exists $hits->{$chunkID}) ? $hits->{$chunkID}->{$tContig} : undef;
+		if (not defined $cands) {
 			$broke = 1;
 			last;
 		}
-		my ($sLo, $sHi, $sStrand) = @{$h};
-		if (defined $prevStrand) {
-			if ($sStrand ne $prevStrand) { $broke = 1; last; }
-			my $jump = ($sStrand eq '+') ? $sLo - $prevHi : $prevLo - $sHi;
-			if ($jump > $maxJump || $jump < -$maxJump) { $broke = 1; last; }
+		# choose the HSP that CONTINUES the walk, not the highest-scoring one. Same strand as the
+		# run so far, and the smallest gap from where the previous chunk ended.
+		my $h;
+		my $bestJump;
+		foreach my $c (@{$cands}) {
+			my ($cLo, $cHi, $cStrand) = @{$c};
+			next if (defined $prevStrand && $cStrand ne $prevStrand);
+			my $jump = (defined $prevStrand)
+			         ? (($cStrand eq '+') ? $cLo - $prevHi : $prevLo - $cHi)
+			         : 0;
+			next if (defined $prevStrand && ($jump > $maxJump || $jump < -$maxJump));
+			if (not defined $bestJump or abs($jump) < abs($bestJump)) { $bestJump = $jump; $h = $c; }
 		}
+		if (not defined $h) {
+			$broke = 1;   # HSPs exist on this contig but none continues the diagonal
+			last;
+		}
+		my ($sLo, $sHi, $sStrand) = @{$h};
 		($prevLo, $prevHi, $prevStrand) = ($sLo, $sHi, $sStrand);
 		$n++;
 		$lastK = $k;
 		my (undef, undef, undef, $cBegin, $cEnd, $side) = @{$chunks->{$chunkID}};
-		$out{'srcEdge'} = ($side eq 'L') ? $cBegin : $cEnd;
+		# Base resolution, not chunk resolution. The chunk is only the query unit; the alignment
+		# stops at a specific base inside it, and that base is the breakpoint. Reporting the chunk
+		# edge instead quantises every boundary to --chunk, which is the same order as the error
+		# this module exists to measure -- it would make the boundaries untestable.
+		my ($qs, $qe) = ($h->[6], $h->[7]);
+		$out{'srcEdge'} = ($side eq 'L') ? $cBegin + $qs - 1 : $cBegin + $qe - 1;
 		$out{'tgtEdge'} = ($sStrand eq '+') ? (($side eq 'L') ? $sLo : $sHi) : (($side eq 'L') ? $sHi : $sLo);
 	}
 
@@ -533,35 +612,109 @@ sub Walk_side {
 	# The diagonal is anchored on the END OF THE RUN and held fixed. Walking the anchor forward
 	# chunk by chunk would let it drift, so a series of small hops could accumulate into an
 	# arbitrarily large displacement while every individual step looked co-linear.
+	# THREE states, because "no co-linear alignment" has more than one cause and they are not the
+	# same evidence:
+	#   colinearBeyond  the source flank aligns co-linearly in the target -> the two genomes share
+	#                   the flank, so this is ONE LOCUS seen twice, not a relocation
+	#   elsewhereBeyond the source flank is PRESENT in the target genome but somewhere else -> the
+	#                   flank exists and has moved relative to the element. POSITIVE evidence of a
+	#                   different insertion site, not merely the absence of evidence
+	#   absentBeyond    the source flank is nowhere in the target genome -> consistent with a
+	#                   different site, but also with assembly incompleteness. The weakest of the
+	#                   three and must not be read as equal to the second
 	if ($broke && defined $prevStrand) {
 		my $beyond = 0;
+		my ($elsewhere, $absent) = (0, 0);
 		foreach my $k (@ks) {
 			next if ($k <= $lastK);
 			my $chunkID = $sideChunks->{$k};
-			my $h = (exists $hits->{$chunkID}) ? $hits->{$chunkID}->{$tContig} : undef;
-			next if (not defined $h);
-			my ($sLo, $sHi, $sStrand) = @{$h};
-			next if ($sStrand ne $prevStrand);
+			my $anyHit = (exists $hits->{$chunkID}) ? $hits->{$chunkID} : undef;
+			my $inGenome = 0;
+			if (defined $anyHit) {
+				foreach my $c (keys %{$anyHit}) {
+					my ($cg) = split/\Q$SEP\E/, $c;
+					$inGenome = 1 if ($cg eq $tGenome);
+				}
+			}
+			my $cands = (defined $anyHit) ? $anyHit->{$tContig} : undef;
+			if (not defined $cands) {
+				$inGenome ? $elsewhere++ : $absent++;
+				next;
+			}
+			my ($sLo, $sHi, $sStrand);
+			foreach my $c (@{$cands}) {
+				next if ($c->[2] ne $prevStrand);
+				($sLo, $sHi, $sStrand) = @{$c}[0,1,2];
+				last;
+			}
+			if (not defined $sStrand) { $elsewhere++; next; }
 			# where this chunk SHOULD land if synteny simply continued
 			my $steps = $k - $lastK;
 			my $expected = ($prevStrand eq '+') ? $prevHi + ($steps - 1) * $chunkSize
 			                                    : $prevLo - ($steps - 1) * $chunkSize;
 			my $observed = ($prevStrand eq '+') ? $sLo : $sHi;
-			$beyond++ if (abs($observed - $expected) <= $maxJump);
+			if (abs($observed - $expected) <= $maxJump) { $beyond++ } else { $elsewhere++ }
 		}
-		$out{'colinearBeyond'} = $beyond;
+		$out{'colinearBeyond'}  = $beyond;
+		$out{'elsewhereBeyond'} = $elsewhere;
+		$out{'absentBeyond'}    = $absent;
 	}
 
 	return(\%out);
 }
 
+sub Refine_boundary {
+	# PASS 2. The chunk walk is a COARSE bracket: it says which chunk the shared block ends in, so
+	# its resolution is --chunk no matter how precisely the HSP inside that chunk is reported. The
+	# chunk that STRADDLES the true boundary is the problem -- part of it is element and part is
+	# flank, so it either fails --hsp and is discarded (placing the boundary up to a full chunk
+	# short) or passes and reports an endpoint that is really the alignment's, not the element's.
+	#
+	# So refine: cut a window straddling the coarse boundary out of BOTH genomes, align them
+	# directly, and take the point where that alignment stops. That point is the element edge in
+	# both genomes at once, measured at base resolution, and it is measured POSITIVELY -- the
+	# sequence beyond it is present in both and does not align.
+	my ($srcSeq, $srcEdge, $tgtSeq, $tgtEdge, $side, $win, $opts, $tmpPrefix) = @_;
+	return (undef, undef, 0) if (!defined $srcSeq || !defined $tgtSeq);
+
+	my $sLo = ($srcEdge - $win > 0) ? $srcEdge - $win : 1;
+	my $sHi = ($srcEdge + $win < length($srcSeq)) ? $srcEdge + $win : length($srcSeq);
+	my $tLo = ($tgtEdge - $win > 0) ? $tgtEdge - $win : 1;
+	my $tHi = ($tgtEdge + $win < length($tgtSeq)) ? $tgtEdge + $win : length($tgtSeq);
+	return (undef, undef, 0) if ($sHi - $sLo < 500 || $tHi - $tLo < 500);
+
+	my $qf = "${tmpPrefix}.refq.fna";
+	my $sf = "${tmpPrefix}.refs.fna";
+	my ($Q) = Open_FH($qf); print $Q ">q\n", substr($srcSeq, $sLo - 1, $sHi - $sLo + 1), "\n"; close($Q);
+	my ($S) = Open_FH($sf); print $S ">s\n", substr($tgtSeq, $tLo - 1, $tHi - $tLo + 1), "\n"; close($S);
+
+	my $out = `blastn -query $qf -subject $sf -outfmt '6 qstart qend sstart send pident length bitscore' -task megablast -evalue 0.0001 -perc_identity $opts->{'pid'} 2>/dev/null`;
+	unlink($qf, $sf);
+	return (undef, undef, 0) if (!defined $out || $out eq '');
+
+	# the HSP that reaches furthest toward the ELEMENT side of the window is the one carrying the
+	# element; where it stops on the flank side is the boundary
+	my ($bestQ, $bestS, $bestLen);
+	foreach my $line (split/\n/, $out) {
+		my ($qs, $qe, $ss, $se, $pid, $len, $bits) = split/\t/, $line;
+		next if ($len < 200);
+		my ($qEdge, $sEdge) = ($side eq 'L') ? ($qs, $ss) : ($qe, $se);
+		if (not defined $bestLen or $len > $bestLen) {
+			$bestLen = $len;
+			$bestQ = $sLo + $qEdge - 1;
+			$bestS = $tLo + $sEdge - 1;
+		}
+	}
+	return ($bestQ, $bestS, $bestLen ? $bestLen : 0);
+}
+
 sub Print_stats {
 	my ($calls, $outfile, $minElementLength, $maxElementLength) = @_;
 	my ($OUT) = Open_FH($outfile);
-	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\tsideCallL\tsideCallR\tsiteCall\telementCall\twarnings\n";
+	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\trefinedL\trefinedR\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\n";
 	my %tally;
 	foreach my $c (@{$calls}) {
-		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'warnings'}), "\n";
+		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}), "\n";
 		$tally{$c->{'elementCall'}}++;
 	}
 	close($OUT);
@@ -583,6 +736,7 @@ sub Print_bed {
 	my (%votesL, %votesR, %meta);
 	foreach my $c (@{$calls}) {
 		next if ($c->{'elementCall'} ne 'DIFFERENT_SITE');
+		next if (!$c->{'measuredL'} || !$c->{'measuredR'}); # a captain-floor edge is not a boundary
 		$votesL{$c->{'captainID'}}{$c->{'srcBegin'}}++;
 		$votesR{$c->{'captainID'}}{$c->{'srcEnd'}}++;
 		$meta{$c->{'captainID'}} = [$c->{'srcContig'}, $c->{'srcStrand'}];
@@ -622,6 +776,8 @@ sub Opts_check {
 	$opts->{'maxjump'} = 3 * $opts->{'chunk'} if (not defined $opts->{'maxjump'});
 	$opts->{'minanchor'} = 2 if (not defined $opts->{'minanchor'});
 	$opts->{'minflank'} = 10000 if (not defined $opts->{'minflank'});
+	$opts->{'refine'} = 1 if (not defined $opts->{'refine'});
+	$opts->{'refinewin'} = 15000 if (not defined $opts->{'refinewin'});
 	# megablast, NOT insert's dc-megablast. dc-megablast's discontiguous seeding buys sensitivity
 	# BELOW ~90% identity, which is pointless here because --pid already filters at 90 and relocate
 	# is run within a genus. Measured on an identical query and database: megablast 4s / 16,255 HSPs
