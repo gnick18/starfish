@@ -1,163 +1,136 @@
 # `starfish relocate` — presence/PRESENCE boundary detection
 
-**Design + implementation notes, 2026-08-11.** Fork of `egluckthaler/starfish` (AGPL-3.0). Written
-to be **merged upstream**, not to live as a permanent fork — Emile is a co-author on the paper and
-the author of starfish, so the target is a module that reads like the rest of the toolkit.
+**Implementation notes, 2026-08-12.** Fork of `egluckthaler/starfish` (AGPL-3.0), written to be
+**merged upstream** rather than live as a permanent fork — Emile is the author of starfish and a
+co-author on the paper, so the target is a module that reads like the rest of the toolkit.
 
-Status: **implemented and running end to end.** Validation not yet done — see *Gating tests*.
+**Status: implemented, 9/9 on synthetic ground truth, partially validated on real data.** What is
+and is not established is set out at the bottom; read that before quoting anything from here.
 
 ## The gap this fills
 
-`starfish insert` finds element boundaries by **presence/ABSENCE**: it searches for a related genome
-that LACKS the element, so the element's two flanks abut. That works, and it is the evidence class
-behind `dr_positive` (1,063 rows, all `boundary=empty`).
+`starfish insert` finds boundaries by **presence/ABSENCE**: it locates a related genome that LACKS
+the element, so the element's two flanks abut. That is the evidence behind `dr_positive`.
 
-It cannot be used where no empty site exists or can be recognised. Measured on our corpus: of 810
-elements whose boundary was supported only by flank variation, **657 (81%) were never scorable by the
-empty-site route** — no genome in the source's genus had both flanks land on a single contig, so the
-presence/absence test could not be *attempted*, let alone fail. By contrast **47 of 47** elements
-found by both methods were scorable. Presence/absence needs surviving synteny; where rearrangement,
-distance or assembly fragmentation has removed it, the test is impossible rather than negative.
-
-(That 81% is a **floor**. Scorability is computed from flank windows that contain element sequence,
-and contamination can only ADD BLAST hits, never remove the host-driven ones — so it can only make an
-element look *more* scorable than it is. The `-max_target_seqs 5000` cap that could have broken that
-monotonicity does not bind: the busiest query in the corpus reaches 154 distinct targets, 32× below
-the cap.)
+It cannot run where no empty site is recognisable. Measured on our corpus, of 810 elements whose
+boundary was supported only by flank variation, **657 (81%) were never scorable by the empty-site
+route** — no genome in the source's genus had both flanks on a single contig, so the test could not
+be *attempted*. By contrast 47 of 47 elements found by both methods were scorable.
 
 `relocate` detects the boundary by **presence/PRESENCE**: the same element at two loci, where the
-sequence *beyond* the element differs. It needs no empty site and no surviving synteny with an
-element-free genome.
+sequence *beyond* it differs. It needs no empty site.
 
-## Input parity with `insert` — the constraint that shaped the design
+## Input parity with `insert`
 
-The first draft of this document had `relocate` taking `-e`, a BED of KNOWN element boundaries. That
-was wrong, and wrong in a way that would have quietly limited the module to refining answers we
-already had. **`insert` is given candidate CAPTAINS (`-b` + `-i`) and discovers the boundary.**
-`relocate` takes exactly the same required arguments, so any dataset already prepared for `insert`
-runs through `relocate` unchanged:
+`insert` is given candidate CAPTAINS, not boundaries, and discovers the edge. `relocate` takes the
+same required arguments, so any dataset prepared for `insert` runs through it unchanged:
 
-    -a assembly tsv    -d blast db    -b captain bed    -i idtag    -x prefix    -o outdir
+    -a assembly tsv   -d blast db   -b captain bed   -i idtag   -x prefix   -o outdir
 
-You do not know where the element is. That is the measurement, not an input.
+An earlier draft took `-e known boundaries`, which would have made this a refiner of answers we
+already had rather than a detector. The boundary is the measurement, never an input.
 
 ## The method
 
-    1. TILE      the region around each captain into fixed --chunk windows, running outward to
-                 --length max in BOTH directions, clipped at contig ends. The captain itself is
-                 chunk C0.
-    2. SEARCH    blastn every chunk against the database, in ONE batched search rather than one
-                 search per element.
-    3. WALK      for each target genome, walk the chunk series outward from the captain while
-                 consecutive chunks stay CO-LINEAR: same target contig, consistent order, one
-                 orientation, target gaps under --maxjump.
-    4. BREAK     where the co-linear run stops is the breakpoint — and it is a breakpoint in both
-                 genomes at once, in real coordinates.
-    5. CALL      does co-linearity resume BEYOND the break? If yes the two genomes share the flank
-                 too and this is one locus seen twice. If no, the flanks diverge: a relocation, and
-                 both boundaries are supported.
+    1. TILE     the region around each captain into --chunk windows, outward to --length max.
+                The captain itself is chunk C0 and is the anchor.
+    2. SEARCH   one batched blastn of every chunk (not one search per element).
+    3. WALK     per target genome, step outward while chunks stay CO-LINEAR: same contig,
+                consistent order, one orientation, target gaps under --maxjump, tolerating up to
+                --maxgapchunks missing chunks.
+    4. BREAK    where the co-linear run stops is the candidate boundary, in both genomes at once.
+    5. CLASSIFY compare the sequence BEYOND the break directly. Homologous -> same locus.
+                No homology -> a jump, and the break is a real edge.
+    6. VERIFY   re-align the called region with nucmer; the target must cover --minintcov of it.
 
-The captain is the **anchor**: a target genome where the captain does not align carries no comparable
-copy, which is the presence/ABSENCE case `insert` handles — a precondition, not a failure.
-
-### Why the ordering matters — the mistake this design exists to avoid
-
-Our first implementation did the reverse: it cut fixed 20 kb flank windows **from a predicted
-boundary**, sketched them with k-mers, and compared element A to element B window-by-window at
-matching indices. Three consequences, all avoided above:
-
-1. **It assumed the boundary.** The predicted edge sat 4.7 kb (captain-side) / 7.2 kb (far-side)
-   INSIDE the true element, so each "flank" window contained element sequence. Measured consequence:
-   across 15,246 element pairs, two elements with different cargo got a different "flank" 97.3% of
-   the time (OR = 147) — the flank was reporting cargo.
-2. **Index-matched comparison assumed the two boundaries were IN REGISTER.** If one element's edge is
-   short by 5 kb, its window *k* is compared against a window 5 kb offset in the other, and
-   everything mismatches — a false relocation call caused by boundary error alone, at an unmeasured
-   rate in both directions.
-3. **It could not emit a boundary at all.** k-mer containment carries no coordinates.
-
-Anchoring on the captain and taking the synteny breakpoint removes all three: the boundary is an
-output rather than an input, each copy's breakpoint is found from its own alignments, and
-registration is irrelevant because nothing is compared by index.
-
-## Five outcomes, none of which may be collapsed
+## Outcomes — none of which may be collapsed
 
 | call | meaning |
 |---|---|
-| `DIFFERENT_SITE` | synteny breaks on both sides and the flanks diverge — a relocation; boundary emitted |
-| `SAME_SITE` | co-linearity resumes past the break — one locus seen twice, not two loci |
-| `CO_LINEAR` | the run reached `--length` max without breaking — the two genomes are simply syntenic here. A real negative |
-| `CAPTAIN_ONLY` | the block breaks, but is shorter than `--length` min — the CAPTAIN GENE in a new context, which is a fact about the gene, not an element boundary |
-| `UNSCORABLE` | a contig ended first — no data, and **not** a negative |
+| `DIFFERENT_SITE` | flanks differ on both sides — a relocation; **the only class with a callable edge** |
+| `DIFFERENT_SITE_WEAK` | one side rests on absence of flank homology rather than on positive difference |
+| `SAME_SITE` | flanks agree — element confirmed present, **NO boundary information** |
+| `CO_LINEAR` | the run reached `--length` max without breaking — the genomes are simply syntenic |
+| `CAPTAIN_ONLY` | the shared block is below `--length` min — the captain gene in a new context |
+| `PARTIAL_COPY` | the target carries less than `--minintcov` of the element — a fragment, not a copy |
+| `UNSCORABLE` | no comparison was possible — **absent evidence, not a negative** |
 
-`CAPTAIN_ONLY` is the one that changes numbers. On the first 5-captain test, **six of eight**
-apparent `DIFFERENT_SITE` calls had shared blocks of 6.8–11.8 kb: the tyrosine recombinase turning up
-in a different genomic context with no element-sized block around it. Counting those as relocations
-overstated the yield threefold. Roughly half of all captain-bearing loci carry nothing but the
-captain, so this population is large and has to be named rather than absorbed.
+`SAME_SITE` is the one most easily misread. presence/presence locates an edge by finding where two
+copies STOP sharing sequence, so it needs the flanks to differ. Where they agree there is no
+transition to find: the element is confirmed present and its edges cannot be called at all. It
+belongs with untested captains for boundary purposes.
 
-## Interface
+## What each parameter is actually for
 
-    starfish relocate -a assembly.tsv -d blastdb -b captains.bed -i tyr -x prefix -o outdir
+| flag | default | why |
+|---|---|---|
+| `--pid` | 90 | **how similar two copies must be to count as the same element.** ~95+ within a population, 90 within a species, 75–85 across species/genera. Below 90 the search task switches to dc-megablast automatically |
+| `--blastopts` | `-task dc-megablast` | matches `insert`. megablast is ~7× faster and adequate WITHIN a species, but cannot seed on diverged copies and would report fewer relocations than `insert` finds on the same input |
+| `--hsp` | 1000 | do NOT lower to chase sensitivity — 500 and 300 both *reduce* recovery, because permissive HSPs manufacture spurious flank homology |
+| `--maxjump` | 6 × chunk | real elements carry internal structural variation >15 kb. Raising 3×→6× took distal error 19,074 → 7,224 bp and SATURATES there |
+| `--maxgapchunks` | 6 | crosses 30 kb of internal difference. **Set from synthetic, not real data** — a larger cargo block will still stop the walk |
+| `--flankpid` | 70 | deliberately BELOW `--pid`: the question is whether ANY homology survives, not whether it is fresh. Forced below `--pid` if set higher |
+| `--minintcov` | 0.5 | fraction of the called element the target must carry, via nucmer. Mirrors `insert`'s `Insert_alignment_check`, inverted — insert CAPS coverage in an empty site, relocate FLOORS it in a copy |
+| `--startradius` | 50000 | adaptive tiling: 83% of walks resolve within 50 kb at 6.5% of the query volume. **Verified to give identical calls to exhaustive tiling** |
+| `--maxhopplaces` / `--minhopconfirm` | 3 / 1 | guards on the contig hop, below |
 
-    --chunk       INT   bp per query chunk tiled outward from the captain      (default: 5000)
-    --length      I-I   min-max element length; bounds the tiling radius       (default: 15000-800000)
-    --pid         INT   min perc identity                                      (default: 90)
-    --hsp         INT   min alignment length, bp                               (default: 1000)
-    --maxjump     INT   max target gap between consecutive co-linear chunks    (default: 3 x --chunk)
-    --minanchor   INT   min co-linear chunks incl. the captain                 (default: 2)
-    --minflank    INT   bp of co-linear sequence beyond a break to call
-                        SAME_SITE rather than DIFFERENT_SITE                   (default: 10000)
-    --blastopts   STR   options passed to blastn
+## Contig hops — walking an element across an assembly join
 
-`--blastopts` dominates runtime: `insert`'s default is
-`-task dc-megablast -evalue 0.0001 -max_target_seqs 1000000`, and on a 17-genome / 547 MB test that
-single blastn took 19.5 of a 22.7 minute run. `dc-megablast` buys sensitivity below ~90% identity,
-which cross-genus flank matching needs; keep it as the default and let users trade it.
+Assembly joins are artifacts of sequencing, not element boundaries, so a walk locked to one target
+contig reports edges that do not exist. Observed directly: a walk stopped at chunk 13 while chunks
+13–17 marched consecutively along a *different contig of the same genome* — 55 kb of element,
+present in the very target being compared, unreachable.
 
-## Cost, and how this scales
+Hops are guarded, because assemblies break **at repeats**, so a hop is attempted exactly where
+sequence is least unique:
 
-Tiling to `--length` max in both directions is the cost driver: 221 captains at a 200 kb radius
-produce 13,210 chunks / 65 MB of query. Two things make the full corpus tractable, neither yet
-implemented:
+1. the current contig must have **run out** — a hop is licensed by missing sequence, never by
+   missing homology
+2. the landing must sit at the **new contig's own edge**, so the contigs abut at the join
+3. the landing chunk must not be promiscuous (`--maxhopplaces`)
+4. following chunks must continue **co-linearly and in one orientation** — a chimeric contig will
+   not march along a diagonal
+5. **rejected outright** if more than one contig qualifies: a real join has one, several is what a
+   repeat looks like
 
-1. **Run per genus, as `insert` and the empty-site search already do.** `--pid 90` cannot be met
-   across genera, so cross-genus comparisons are wasted work. ~290 genus jobs is also exactly the
-   many-small-jobs shape that suits HTCondor.
-2. **Adaptive tiling.** Start at a modest radius and re-tile outward only for captains whose walk
-   returns `CO_LINEAR` (i.e. actually reached the limit). Most elements are far below 800 kb, so the
-   large radius is paid for on every captain to serve a small minority.
+Not implemented: full reciprocity — walking back from the new contig to confirm it returns.
 
-## Output
+## Absent evidence is reported, not inferred
 
-`<prefix>.relocate.bed` — the standard 7-column starfish BED, one consensus boundary per captain,
-taken as the modal breakpoint across all targets supporting a `DIFFERENT_SITE` call, with
-`SUPPORT=n`. Consensus across independent copies is the point: a boundary seen once is an alignment,
-a boundary seen in three unrelated genomes is a property of the element.
+Every count has a denominator, and it is not the number of captains — it is the number of
+comparisons that could be made. `<prefix>.relocate.absent` names each unpowered captain and why,
+with reasons kept apart because they have different remedies:
 
-`<prefix>.relocate.stats` — one row per (captain, target genome), carrying both breakpoints, the
-co-linear run lengths, the beyond-break co-linearity on each side, the per-side call, `siteCall` and
-`elementCall`.
+    no target carried a comparable copy    -> a sampling fact; more genomes
+    ran off the target contig              -> a sequence-quality fact; better assemblies
+    source sequence is a run of Ns         -> missing data
+    element continues on another contig    -> a hop was not licensed
+    target assembly too fragmented         -> ineligible input, known before the run
 
-## Gating tests — none of these has been run
+An up-front contiguity check names ineligible genomes **before** the run: a contig shorter than
+element + flank cannot support the test at all. Measured, fusxyl (N50 0.05 Mb) produced 63 of 74
+comparisons UNSCORABLE, against aspory (N50 4.89 Mb) which produced boundaries.
 
-1. **Signed agreement with the existing calls.** `proto/compare_to_manifest.py`. Note the sign: the
-   k-mer route's edges are known to sit ~4.7 kb / ~7.2 kb inside the true element, so the manifest is
-   a systematically SHORT reference, not a correct one. Agreement to the base pair would be the *bad*
-   outcome — it would mean relocate inherited the same error. The prediction is a median offset near
-   **+11.9 kb total**, recovered independently by a method sharing none of the k-mer machinery.
-2. **Held-out empty sites.** Take elements that DO have an empty site, hide it, call the boundary by
-   `relocate` alone, compare base-pair. This is the paper's validation figure — the right test,
-   because presence/presence is supposed to reach elements presence/absence cannot. Needs a genus
-   with many empty-site calls; Talaromyces has only 4, so this runs on Aspergillus (683) or
-   Fusarium (365).
-3. **Head-to-head against the k-mer route.** How many existing relocation calls were registration
-   artifacts (defect 2)? Until this exists, every count from the k-mer route is provisional.
+## Established, and not
+
+**Established.**
+- 9/9 on synthetic genomes with known boundaries, including three where the target's copy is split
+  across contigs. Both jump edges accurate to **1 bp**.
+- Adaptive tiling gives **identical calls** to exhaustive tiling (0 decision-column differences).
+- The flank homology test removes **48% of jump calls** as false positives, one-directional, with
+  the threshold in an empirical gap (jumps ≤925 bp of flank homology, same-site ≥1,728 bp).
+- Distal-edge accuracy on 24 contiguous genomes: **median +60 bp, ~half within 5 kb, n≈43**,
+  consistent across adaptive, exhaustive and hop-enabled runs.
+
+**Not established.**
+- Recovery is ~30–55% of evaluated elements and the causes are only partly separated.
+- Contig hops fire on real data (45 of 619 comparisons) but have **not** been shown to improve
+  accuracy; on contiguous genomes most hopped comparisons still end UNSCORABLE.
+- `--maxgapchunks` is the one default taken from synthetic rather than real data.
+- No head-to-head runtime or recall comparison against `insert` on the same task.
 
 ## Upstream path
 
-`Parse_longest_HSP_per_genome`, `Parse_longest_HSP_per_query`, `Print_bed`, `Print_stats` and
-`Opts_check` currently live inside `main/insert`. Lifting them into `Fishtank::Utils` is a clean
-behaviour-preserving PR that should land FIRST, so the `relocate` diff is small and reviewable.
-`relocate` presently carries its own `Print_bed`/`Print_stats`/`Opts_check`, which is the duplication
-that refactor removes.
+`Parse_longest_HSP_per_genome`, `Print_bed`, `Print_stats` and `Opts_check` live inside
+`main/insert`. Lifting them into `Fishtank::Utils` is a behaviour-preserving PR that should land
+first, so the `relocate` diff is small and reviewable.
