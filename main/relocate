@@ -621,9 +621,20 @@ sub Call_breakpoints {
 			push @warn, "R:boundary_is_captain_floor" if (!$measR);
 			my $sharedSpan = $srcRight - $srcLeft + 1;
 
-			# breakpoint in TARGET coordinates
+			# breakpoint in TARGET coordinates.
+			#
+			# A side with no co-linear chunk yields no target edge -- and that is the NORMAL case,
+			# not an edge case: the captain sits at one END of its element, so the outward side has
+			# no element to walk into. Measured on the oryzae fixture, 12 of 18 relocation calls had
+			# exactly one target edge undefined, which silently disabled the interior-coverage check
+			# on two thirds of the calls it was written for.
+			#
+			# The captain's own landing in the target supplies the missing end. It is the anchor the
+			# whole walk is built on, so using it here is consistent rather than a fallback.
 			my $tgtLo = $res{'L'}->{'tgtEdge'};
 			my $tgtHi = $res{'R'}->{'tgtEdge'};
+			$tgtLo = $capHit->[0] if (not defined $tgtLo);
+			$tgtHi = $capHit->[1] if (not defined $tgtHi);
 			($tgtLo, $tgtHi) = ($tgtHi, $tgtLo) if (defined $tgtLo && defined $tgtHi && $tgtLo > $tgtHi);
 
 			# Does the co-linear run END inside the tiled region, or run off a contig?
