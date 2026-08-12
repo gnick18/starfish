@@ -78,6 +78,16 @@ Optional:
                            (default: 50000)
 --growth            INT    factor the radius grows by each round.
                            (default: 4)
+--noflankcheck             skip the direct flank homology test. that test is what
+                           separates a DIVERGED flank (same locus, drifted) from a
+                           DIFFERENT one (a jump); without it, divergence past
+                           --pid reads as relocation.
+--flankpid          INT    min identity for the flank homology test. deliberately
+                           BELOW --pid: the question is whether any homology
+                           survives, not whether it is fresh. (default: 70)
+--flankwin          INT    bp beyond the boundary compared. (default: 20000)
+--minflankaln       INT    aligned bp needed to call a flank homologous rather
+                           than absent. (default: 1000)
 --maxgapchunks      INT    consecutive non-matching chunks the walk tolerates
                            before calling the run over. two copies of one
                            element differ internally -- that is cargo -- so
@@ -126,6 +136,10 @@ main: {
 		'startradius=i',
 		'growth=i',
 		'maxgapchunks=i',
+		'flankcheck!',
+		'flankpid=i',
+		'flankwin=i',
+		'minflankaln=i',
 		'threads|T=i',
 		'h|help');
 	Opts_check(\%opts);
@@ -530,7 +544,7 @@ sub Call_breakpoints {
 			#                 genomes are simply syntenic here over a distance longer than any
 			#                 element we are willing to call. A real negative, not a failure.
 			#   a break       synteny stopped inside the window. This is the measurement.
-			my %sideCall;
+			my (%sideCall, %flankAln, %flankPid);
 			foreach my $side ('L', 'R') {
 				my $r = $res{$side};
 				if ($r->{'stopReason'} eq 'contig_edge') {
@@ -548,14 +562,33 @@ sub Call_breakpoints {
 					# synteny continues past the shared block: the two genomes share the flank too,
 					# so this is the same locus, not a relocation
 					$sideCall{$side} = 'SAME_SITE';
-				} elsif ($r->{'elsewhereBeyond'} > 0) {
-					# the flank IS in this genome, just not next to the element. Positive evidence.
-					$sideCall{$side} = 'DIFFERENT_SITE';
 				} else {
-					# the flank is nowhere in the target. Consistent with a different site, but also
-					# with an incomplete assembly, so it is recorded as the weaker class.
-					$sideCall{$side} = 'FLANK_ABSENT';
-					push @warn, "${side}:flank_absent_from_target";
+					# The walk found no co-linear flank. Before calling that a jump, test the
+					# flanks DIRECTLY at low stringency -- a diverged flank at the same locus is
+					# homologous but not co-linear, and is not a relocation.
+					my ($aln, $pid) = (0, 0);
+					if ($opts->{'flankcheck'}) {
+						my $sSeq = $assemblies->{$srcGenome}->{$srcContig};
+						my $tSeq = $assemblies->{$tGenome}->{$tContig};
+						$tSeq = Load_contig($opts->{'paths'}->{$tGenome}, $tContig) if (not defined $tSeq);
+						my $edge = ($side eq 'L') ? $srcLeft : $srcRight;
+						($aln, $pid) = Flank_homology($sSeq, $edge, $side, $tSeq,
+							(defined $tgtLo ? $tgtLo : 0), (defined $tgtHi ? $tgtHi : 0),
+							$opts->{'flankwin'}, $opts, "$opts->{'outdir'}/$opts->{'prefix'}.fh");
+					}
+					$flankAln{$side} = $aln;
+					$flankPid{$side} = $pid;
+					if ($aln >= $opts->{'minflankaln'}) {
+						# homologous but not co-linear: the locus is shared and the flank has drifted
+						$sideCall{$side} = 'SAME_SITE';
+						push @warn, sprintf("%s:flank_diverged_not_different(%dbp_at_%.0f%%)", $side, $aln, $pid);
+					} elsif ($r->{'elsewhereBeyond'} > 0) {
+						# the flank IS in this genome, just not next to the element. Positive evidence.
+						$sideCall{$side} = 'DIFFERENT_SITE';
+					} else {
+						$sideCall{$side} = 'FLANK_ABSENT';
+						push @warn, "${side}:flank_absent_from_target";
+					}
 				}
 			}
 
@@ -632,6 +665,8 @@ sub Call_breakpoints {
 				beyondR     => $res{'R'}->{'colinearBeyond'},
 				elsewhereL  => $res{'L'}->{'elsewhereBeyond'},
 				elsewhereR  => $res{'R'}->{'elsewhereBeyond'},
+				flankAlnL   => ($flankAln{'L'} || 0),
+				flankAlnR   => ($flankAln{'R'} || 0),
 				refinedL    => (defined $refL) ? 1 : 0,
 				refinedR    => (defined $refR) ? 1 : 0,
 				capAnchors  => $nCapCands,
@@ -694,8 +729,15 @@ sub Walk_side {
 		foreach my $c (@{$cands}) {
 			my ($cLo, $cHi, $cStrand) = @{$c};
 			next if (defined $prevStrand && $cStrand ne $prevStrand);
+			# THE DIAGONAL MUST ADVANCE WITH THE GAP. After skipping g chunks, the next shared
+			# chunk lies ~g+1 chunk-widths further along, not adjacent -- comparing it against the
+			# last matched position makes the gap itself look like a jump and the resumed chunk is
+			# rejected. Measured: a 30 kb cargo block (6 chunks) produced a 30 kb apparent jump
+			# against a 15 kb --maxjump, so sharing that plainly resumed was never accepted and a
+			# real relocation was called SAME_SITE.
+			my $expect = $gapRun * $chunkSize;
 			my $jump = (defined $prevStrand)
-			         ? (($cStrand eq '+') ? $cLo - $prevHi : $prevLo - $cHi)
+			         ? ((($cStrand eq '+') ? $cLo - $prevHi : $prevLo - $cHi) - $expect)
 			         : 0;
 			next if (defined $prevStrand && ($jump > $maxJump || $jump < -$maxJump));
 			if (not defined $bestJump or abs($jump) < abs($bestJump)) { $bestJump = $jump; $h = $c; }
@@ -815,6 +857,62 @@ sub Load_contig {
 	return ($seq ne "") ? $seq : undef;
 }
 
+sub Flank_homology {
+	# DIVERGENT FLANKS ARE NOT DIFFERENT FLANKS, and only the second is a jump.
+	#
+	# The walk decides "same locus" by asking whether flanking chunks are CO-LINEAR at --pid 90.
+	# A flank at the SAME locus that has merely diverged past 90% fails that test and the call
+	# flips to a relocation. Measured on synthetic data where the answer is known: 15% flank
+	# substitution, same locus, no jump -- reported as DIFFERENT_SITE. And on real data, a call
+	# with a 442 kb span against a 94 kb element had 7,706 bp of 100%-IDENTICAL flank sitting just
+	# beyond the boundary it drew.
+	#
+	# So before declaring a jump, align the source's beyond-sequence directly against the target's
+	# at LOW stringency. Homology at any identity means the locus is shared and the sequence has
+	# drifted; only the complete ABSENCE of homology is a jump.
+	#
+	# Both target sides are tested because the copy may be inverted, which is cheaper and less
+	# error-prone than tracking orientation through the walk.
+	my ($srcSeq, $srcEdge, $side, $tgtSeq, $tgtLo, $tgtHi, $win, $opts, $tmp) = @_;
+	return (0, 0) if (!defined $srcSeq || !defined $tgtSeq || !defined $tgtLo || !defined $tgtHi);
+
+	my ($sLo, $sHi) = ($side eq 'L') ? ($srcEdge - $win, $srcEdge - 1) : ($srcEdge + 1, $srcEdge + $win);
+	$sLo = 1 if ($sLo < 1); $sHi = length($srcSeq) if ($sHi > length($srcSeq));
+	return (0, 0) if ($sHi - $sLo < 500);
+
+	my ($Q) = Open_FH("${tmp}.fq.fna");
+	print $Q ">srcflank
+", substr($srcSeq, $sLo - 1, $sHi - $sLo + 1), "
+";
+	close($Q);
+
+	my ($S) = Open_FH("${tmp}.fs.fna");
+	foreach my $sd ('lo', 'hi') {
+		my ($a, $b) = ($sd eq 'lo') ? ($tgtLo - $win, $tgtLo - 1) : ($tgtHi + 1, $tgtHi + $win);
+		$a = 1 if ($a < 1); $b = length($tgtSeq) if ($b > length($tgtSeq));
+		next if ($b - $a < 500);
+		print $S ">tgtflank_$sd
+", substr($tgtSeq, $a - 1, $b - $a + 1), "
+";
+	}
+	close($S);
+	return (0, 0) if (! -s "${tmp}.fs.fna");
+
+	# dc-megablast, NOT megablast: discontiguous seeding is what finds homology BELOW ~90%
+	# identity, which is the entire point of this test.
+	my $out = `blastn -query ${tmp}.fq.fna -subject ${tmp}.fs.fna -task dc-megablast -evalue 1e-5 -perc_identity $opts->{'flankpid'} -outfmt '6 length pident' 2>/dev/null`;
+	unlink("${tmp}.fq.fna", "${tmp}.fs.fna");
+	return (0, 0) if (!defined $out || $out eq '');
+	my ($aln, $best) = (0, 0);
+	foreach my $line (split/\n/, $out) {
+		my ($len, $pid) = split/\t/, $line;
+		next if (not defined $len || $len < 200);
+		$aln += $len;
+		$best = $pid if ($pid > $best);
+	}
+	return ($aln, $best);
+}
+
 sub Refine_boundary {
 	# PASS 2. The chunk walk is a COARSE bracket: it says which chunk the shared block ends in, so
 	# its resolution is --chunk no matter how precisely the HSP inside that chunk is reported. The
@@ -863,10 +961,10 @@ sub Refine_boundary {
 sub Print_stats {
 	my ($calls, $outfile, $minElementLength, $maxElementLength) = @_;
 	my ($OUT) = Open_FH($outfile);
-	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\trefinedL\trefinedR\tcapAnchors\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\n";
+	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\tflankAlnL\tflankAlnR\trefinedL\trefinedR\tcapAnchors\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\n";
 	my %tally;
 	foreach my $c (@{$calls}) {
-		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}), "\n";
+		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'flankAlnL'}, $c->{'flankAlnR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}), "\n";
 		$tally{$c->{'elementCall'}}++;
 	}
 	close($OUT);
@@ -933,6 +1031,10 @@ sub Opts_check {
 	$opts->{'startradius'} = 50000 if (not defined $opts->{'startradius'});
 	$opts->{'growth'} = 4 if (not defined $opts->{'growth'});
 	$opts->{'maxgapchunks'} = 2 if (not defined $opts->{'maxgapchunks'});
+	$opts->{'flankcheck'} = 1 if (not defined $opts->{'flankcheck'});
+	$opts->{'flankpid'} = 70 if (not defined $opts->{'flankpid'});
+	$opts->{'flankwin'} = 20000 if (not defined $opts->{'flankwin'});
+	$opts->{'minflankaln'} = 1000 if (not defined $opts->{'minflankaln'});
 	# megablast, NOT insert's dc-megablast. dc-megablast's discontiguous seeding buys sensitivity
 	# BELOW ~90% identity, which is pointless here because --pid already filters at 90 and relocate
 	# is run within a genus. Measured on an identical query and database: megablast 4s / 16,255 HSPs

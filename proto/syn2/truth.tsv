@@ -1,0 +1,13 @@
+#case	genome	contig	elem_start	elem_end	elem_len	expected_call
+TRUE_JUMP	syntruejumpa	syntruejumpa_ctg1	200001	260000	60000	DIFFERENT_SITE
+TRUE_JUMP	syntruejumpb	syntruejumpb_ctg1	200001	260000	60000	DIFFERENT_SITE
+SAME_SITE_CLEAN	synsamesitecleana	synsamesitecleana_ctg1	200001	260000	60000	SAME_SITE
+SAME_SITE_CLEAN	synsamesitecleanb	synsamesitecleanb_ctg1	200001	260000	60000	SAME_SITE
+SAME_SITE_DIVERGED	synsamesitedivergeda	synsamesitedivergeda_ctg1	200001	260000	60000	SAME_SITE
+SAME_SITE_DIVERGED	synsamesitedivergedb	synsamesitedivergedb_ctg1	200001	260000	60000	SAME_SITE
+SAME_SITE_INDEL	synsamesiteindela	synsamesiteindela_ctg1	200001	260000	60000	SAME_SITE
+SAME_SITE_INDEL	synsamesiteindelb	synsamesiteindelb_ctg1	212001	272000	60000	SAME_SITE
+SAME_SITE_INVERTED	synsamesiteinverteda	synsamesiteinverteda_ctg1	200001	260000	60000	SAME_SITE
+SAME_SITE_INVERTED	synsamesiteinvertedb	synsamesiteinvertedb_ctg1	200001	260000	60000	SAME_SITE
+JUMP_CARGO_DIFF	synjumpcargodiffa	synjumpcargodiffa_ctg1	200001	260000	60000	DIFFERENT_SITE
+JUMP_CARGO_DIFF	synjumpcargodiffb	synjumpcargodiffb_ctg1	200001	260000	60000	DIFFERENT_SITE
