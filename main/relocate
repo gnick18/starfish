@@ -403,6 +403,9 @@ blastn                 $opts{blastopts}\n\n";
 	my $listFile = "$opts{'outdir'}/$opts{'prefix'}.relocate.viz.list";
 	Print_viz($calls, $capCoords, $vizFile, $listFile, $opts{'separator'});
 
+	my $absentFile = "$opts{'outdir'}/$opts{'prefix'}.relocate.absent";
+	Print_absent($calls, $capCoords, \%contigLength, \%opts, $absentFile);
+
 	my $statsFile = "$opts{'outdir'}/$opts{'prefix'}.relocate.stats";
 	my $bedFile   = "$opts{'outdir'}/$opts{'prefix'}.relocate.bed";
 	Print_stats($calls, $statsFile, $minElementLength, $maxElementLength);
@@ -1347,6 +1350,107 @@ sub Print_viz {
 	print "  starfish locus-viz -m element -a <assembly.tsv> -b $bedFile -l $listFile \\\n";
 	print "                     -A minimap2 -U 20000 -D 20000 -x <prefix> -o <outdir>\n"
 		if ($n > 0);
+}
+
+sub Print_absent {
+	# WHY A CAPTAIN HAS NO POWER TO TEST FLANK DIVERGENCE -- stated per captain, in the output.
+	#
+	# The question relocate answers is "do this element's flanks differ at another locus?", and a
+	# captain can fail to answer it for reasons that have nothing to do with the element. Reporting
+	# only the calls invites treating those captains as evidence of no relocation, which is the
+	# error this project has had to undo most often.
+	#
+	# Grant: "say we cant find power on flank diverging because of x y or z". So the report is
+	# captain-centric and names the reason, rather than tallying failed comparisons.
+	#
+	# A captain is UNPOWERED when no comparison it took part in produced a usable answer. That is
+	# different from a captain that was tested and found to sit at the same site -- the second is a
+	# measurement, the first is a gap.
+	my ($calls, $capCoords, $contigLength, $opts, $outfile) = @_;
+	my ($OUT) = Open_FH($outfile);
+
+	my (%tested, %reasons, %ntgt);
+	foreach my $c (@{$calls}) {
+		my $cap = $c->{'captainID'};
+		$ntgt{$cap}++;
+		if ($c->{'elementCall'} ne 'UNSCORABLE') { $tested{$cap} = 1; next; }
+		my $w = $c->{'warnings'};
+		my $r = ($w =~ m/fragmented_assembly/)          ? 'target assembly too fragmented to hold element+flank'
+		      : ($w =~ m/truncated_by_assembly_join/)   ? 'element continues on another contig; no hop was licensed'
+		      : ($w =~ m/assembly_gap/)                 ? 'source sequence is a run of Ns here'
+		      : ($w =~ m/contig_edge/)                  ? 'ran off the target contig before reaching a flank'
+		      : ($w =~ m/no_colinear_chunk/)            ? 'captain aligned but no flanking chunk did'
+		      : 'unclassified';
+		$reasons{$cap}{$r}++;
+	}
+
+	# captains that appear in the BED but never produced a single comparison: no target carried a
+	# recognisable copy, so the question was never askable
+	foreach my $cap (keys %{$capCoords}) {
+		$ntgt{$cap} = 0 if (not exists $ntgt{$cap});
+		$reasons{$cap}{'no target genome carried a comparable copy of this element'}++
+			if ($ntgt{$cap} == 0);
+	}
+
+	my @unpowered = grep { !$tested{$_} } sort keys %reasons;
+	print $OUT "# NO POWER TO TEST FLANK DIVERGENCE, per captain.\n";
+	print $OUT "# NOTE a captain absent from this file is not automatically boundary-evidenced: a\n";
+	print $OUT "# copy found at the SAME site confirms the element exists but yields no edge, since\n";
+	print $OUT "# presence/presence locates a boundary only where two copies STOP sharing sequence.\n";
+	print $OUT "# These captains were NOT tested. They are not captains whose element failed to\n";
+	print $OUT "# relocate -- nothing was measured. Never pool them with SAME_SITE or CO_LINEAR,\n";
+	print $OUT "# which are measurements, nor count them in a denominator of tested elements.\n";
+	print $OUT "captainID\tn_comparisons\twhy_no_power\n";
+	my %tally;
+	foreach my $cap (@unpowered) {
+		my @r = sort { $reasons{$cap}{$b} <=> $reasons{$cap}{$a} } keys %{$reasons{$cap}};
+		$tally{$r[0]}++;
+		print $OUT join("\t", $cap, ($ntgt{$cap} // 0), join("; ", @r)), "\n";
+	}
+	close($OUT);
+
+	# THE THREE-WAY VERDICT, per captain. "No copy found" and "copy found, flanks agree" are
+	# completely different results and must not share a bucket: the first is absence of evidence,
+	# the second is evidence of absence -- the element is present in another genome and has NOT
+	# moved. Only the second belongs in a denominator of elements that could have relocated.
+	my (%verdict);
+	foreach my $c (@{$calls}) {
+		my $cap = $c->{'captainID'};
+		my $e = $c->{'elementCall'};
+		if ($e eq 'DIFFERENT_SITE' || $e eq 'DIFFERENT_SITE_WEAK') { $verdict{$cap} = 'RELOCATED'; }
+		elsif (($e eq 'SAME_SITE' || $e eq 'CO_LINEAR') && ($verdict{$cap} // '') ne 'RELOCATED') {
+			$verdict{$cap} = 'FOUND_SAME_SITE';
+		}
+	}
+	my ($nRel, $nSame) = (0, 0);
+	foreach my $v (values %verdict) { $nRel++ if ($v eq 'RELOCATED'); $nSame++ if ($v eq 'FOUND_SAME_SITE'); }
+
+	my $nTested = scalar keys %tested;
+	my $nTotal  = scalar keys %{$capCoords};
+	printf("\n=== WHAT WAS FOUND, per captain (n=%d) ===\n", $nTotal);
+	printf("  %5d RELOCATED        a copy was found and the flanks DIFFER\n", $nRel);
+	printf("  %5d FOUND_SAME_SITE  a copy was found and the flanks AGREE -- present, has not moved\n", $nSame);
+	printf("  %5d NOT TESTED       no comparison could be made; nothing was measured\n", scalar @unpowered);
+	print  "\n  ONLY THE RELOCATED SET HAS CALLABLE EDGES. presence/PRESENCE locates a boundary by\n";
+	print  "  finding where two copies STOP sharing sequence, so it needs the flanks to differ. Where\n";
+	print  "  they agree there is no transition to find: the element is confirmed present, and its\n";
+	print  "  edges cannot be called from that comparison at all. A FOUND_SAME_SITE captain is not a\n";
+	print  "  captain with a poor boundary -- it has NO boundary evidence, the same as an untested\n";
+	print  "  one, and differs only in that we know the element is there.\n";
+	printf("\n  The rate of relocation is %d/%d = %.0f%% of captains where the question could be\n",
+	       $nRel, ($nRel + $nSame) || 1, 100 * $nRel / (($nRel + $nSame) || 1));
+	printf("  asked. Using %d as the denominator instead would understate it by %.0f%%.\n",
+	       $nTotal, 100 * ($nRel / (($nRel + $nSame) || 1) - $nRel / ($nTotal || 1)));
+	printf("\n%d of %d captains could be tested for flank divergence; %d could NOT.\n",
+	       $nTested, $nTotal, scalar @unpowered);
+	if (scalar @unpowered > 0) {
+		print "  No power to test these, because:\n";
+		foreach my $r (sort { $tally{$b} <=> $tally{$a} } keys %tally) {
+			printf("    %5d captains  %s\n", $tally{$r}, $r);
+		}
+		print "  Listed in $outfile. They were NOT tested -- do not read them as evidence that\n";
+		print "  these elements have not moved.\n";
+	}
 }
 
 sub Print_stats {
