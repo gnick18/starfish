@@ -215,6 +215,44 @@ blastn                 $opts{blastopts}\n\n";
 	$datestring = localtime();
 	printf("[%s] %d contigs indexed; sequence held for %d of %d genomes (the ones carrying captains)\n",
 	       $datestring, scalar keys %contigLength, $nseq, scalar keys %{$assemblyPaths});
+
+	# ASSEMBLY CONTIGUITY IS A PRECONDITION, NOT A RESULT.
+	#
+	# presence/PRESENCE needs the walk to reach sequence BEYOND the element. On a contig shorter
+	# than element + flank it runs off the end and every comparison returns UNSCORABLE -- correctly,
+	# because there is no data there, but a reader sees a pile of failures rather than an
+	# ineligible input. Measured: fusxyl assemblies have an N50 of 0.05 Mb against a 33 kb median
+	# element, and produced 63 UNSCORABLE of 74 comparisons; the oryzae assemblies have an N50 of
+	# 4.89 Mb and produced boundaries. Absent evidence is not a failed test, and the tool should
+	# say which it is BEFORE the run rather than leave it to be inferred from the output.
+	my $needLen = $minElementLength + 2 * $opts{'flankwin'};
+	my (%usable, @unusable);
+	foreach my $contigID (keys %contigLength) {
+		my ($g) = split/\Q$opts{'separator'}\E/, $contigID;
+		$usable{$g}{'tot'} += $contigLength{$contigID};
+		$usable{$g}{'ok'}  += $contigLength{$contigID} if ($contigLength{$contigID} >= $needLen);
+	}
+	my $nPoor = 0;
+	foreach my $g (sort keys %usable) {
+		my $frac = $usable{$g}{'tot'} ? $usable{$g}{'ok'} / $usable{$g}{'tot'} : 0;
+		if ($frac < 0.5) {
+			$nPoor++;
+			push @unusable, sprintf("%s (%.0f%%)", $g, 100 * $frac);
+		}
+	}
+	$datestring = localtime();
+	printf("[%s] contiguity: %d of %d genomes have <50%% of their assembly in contigs >= %d bp\n",
+	       $datestring, $nPoor, scalar keys %usable, $needLen);
+	if ($nPoor > 0) {
+		print "  These cannot support presence/presence regardless of the biology -- the walk runs\n";
+		print "  off a contig before reaching flanking sequence, so their comparisons return\n";
+		print "  UNSCORABLE as ABSENT EVIDENCE, not as a failed test:\n";
+		my $shown = join(", ", @unusable[0 .. ($#unusable < 7 ? $#unusable : 7)]);
+		print "    $shown", ($nPoor > 8 ? sprintf(", ... and %d more", $nPoor - 8) : ""), "\n";
+		printf("  Element+flank needs %d bp; raise --length min or --flankwin to relax.\n", $needLen);
+	}
+	$opts{'poorAsm'} = { map { $_ => 1 } map { (split/ /, $_)[0] } @unusable };
+
 	$datestring = localtime();
 	my $nCap = scalar keys %{$capCoords};
 	usage("\nError: no features with idtag $opts{'idtag'} found in $opts{'bed'}\n") if ($nCap == 0);
@@ -556,7 +594,10 @@ sub Call_breakpoints {
 				my $r = $res{$side};
 				if ($r->{'stopReason'} eq 'contig_edge') {
 					$sideCall{$side} = 'UNSCORABLE';
-					push @warn, "${side}:contig_edge";
+					# distinguish "this contig happened to end" from "this assembly could never
+					# have supported the test" -- the second is an input property, not a result
+					my $poor = ($opts->{'poorAsm'}->{$srcGenome} || $opts->{'poorAsm'}->{$tGenome});
+					push @warn, $poor ? "${side}:contig_edge_fragmented_assembly" : "${side}:contig_edge";
 				} elsif ($r->{'stopReason'} eq 'assembly_gap') {
 					$sideCall{$side} = 'UNSCORABLE';
 					push @warn, "${side}:assembly_gap";

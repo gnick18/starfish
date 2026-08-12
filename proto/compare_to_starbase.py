@@ -151,7 +151,32 @@ def main():
         if not l or not h or not t:
             print(f"\n=== ACCURACY {label}: no fully-measured calls to score ===")
             return
-        print(f"\n=== ACCURACY {label} -- MEASURED EDGES ONLY (positive = OUTSIDE StarBase's) ===")
+        # GROUP BY BIOLOGY, NOT BY CONTIG ORIENTATION. The captain sits at one END of its element,
+        # so "lower" and "upper" mix the captain-PROXIMAL edge of some elements with the DISTAL
+        # edge of others. Those two behave completely differently -- proximal is near-exact,
+        # distal is where the error lives -- and pooling them turns a systematic pattern into
+        # noise. Measured on the Fusarium fixture: by contig orientation, lower -308 / upper
+        # +38,523 with 0/7 within 5 kb; by proximal/distal, +392 and -1,819 with 5/9 and 4/9.
+        prox, dist = [], []
+        for m in ms:
+            d, r = m
+            span = max(d["ee"] - d["eb"], 1)
+            at_low = (d["cb"] - d["eb"]) / span < 0.5
+            lo_err = int(r["srcBegin"]) - d["eb"] if r.get("measuredL") == "1" else None
+            hi_err = int(r["srcEnd"]) - d["ee"] if r.get("measuredR") == "1" else None
+            p_err, d_err = (lo_err, hi_err) if at_low else (hi_err, lo_err)
+            if p_err is not None:
+                prox.append(p_err)
+            if d_err is not None:
+                dist.append(d_err)
+        print(f"\n=== ACCURACY {label} -- BY POSITION RELATIVE TO THE CAPTAIN ===")
+        for lab, xs in (("captain-PROXIMAL", prox), ("DISTAL", dist)):
+            if not xs:
+                continue
+            print(f"  {lab:18} n={len(xs):>3}  median {st.median(xs):>+9,.0f}   "
+                  f"|err|<2kb {sum(1 for v in xs if abs(v) < 2000)}/{len(xs)}   "
+                  f"|err|<5kb {sum(1 for v in xs if abs(v) < 5000)}/{len(xs)}")
+        print(f"\n  (contig-oriented view, kept only for comparison with older runs)")
         for lab, xs in (("lower edge", l), ("upper edge", h)):
             print(f"  {lab:12} median {st.median(xs):>+9,.0f}   mean {st.mean(xs):>+9,.0f}   "
                   f"|err|<5kb {sum(1 for v in xs if abs(v) < 5000)}/{len(xs)}")
