@@ -125,6 +125,21 @@ def main():
     seg = hostA_R[:20000]
     cases["SAME_SITE_INVERTED"] = (hostA_L + ELEM + hostA_R,
                                    hostA_L + ELEM + seg.translate(COMP)[::-1] + hostA_R[20000:])
+    # THE ELEMENT SPLIT ACROSS AN ASSEMBLY JOIN in the target. This is the case a single-contig
+    # walk cannot see: the element is intact biologically and broken only by sequencing. Genome b
+    # carries the same element at the same locus, but its assembly breaks in the middle of it.
+    half = a.elem // 2
+    cases["SPLIT_TARGET"] = (hostA_L + ELEM + hostA_R,
+                             [hostA_L + ELEM[:half], ELEM[half:] + hostA_R])
+    # the same break, but at a DIFFERENT locus -- a real jump whose target copy is also split.
+    # Both signals must survive together or the hop has traded one error for another.
+    cases["SPLIT_JUMP"] = (hostA_L + ELEM + hostA_R,
+                           [hostB_L + ELEM[:half], ELEM[half:] + hostB_R])
+    # ORIENTATION FLIP AT THE JOIN. Contig order and strand are arbitrary in an assembly, so the
+    # continuation may be reverse-complemented. A hop that assumes forward order misses these.
+    cases["SPLIT_REVCOMP"] = (hostA_L + ELEM + hostA_R,
+                              [hostA_L + ELEM[:half],
+                               (ELEM[half:] + hostA_R).translate(COMP)[::-1]])
     # a jump AND the copies differ internally: the shared block is smaller than either element
     mid = a.elem // 2
     ELEM_ALT = ELEM[:mid - a.cargo // 2] + CARGO_ALT + ELEM[mid + a.cargo // 2:]
@@ -134,18 +149,27 @@ def main():
     truth.write("#case\tgenome\tcontig\telem_start\telem_end\telem_len\texpected_call\n")
     EXPECT = {"TRUE_JUMP": "DIFFERENT_SITE", "SAME_SITE_CLEAN": "SAME_SITE",
               "SAME_SITE_DIVERGED": "SAME_SITE", "SAME_SITE_INDEL": "SAME_SITE",
-              "SAME_SITE_INVERTED": "SAME_SITE", "JUMP_CARGO_DIFF": "DIFFERENT_SITE"}
+              "SAME_SITE_INVERTED": "SAME_SITE", "JUMP_CARGO_DIFF": "DIFFERENT_SITE",
+              "SPLIT_TARGET": "SAME_SITE", "SPLIT_JUMP": "DIFFERENT_SITE",
+              "SPLIT_REVCOMP": "SAME_SITE"}
     for case, (sa, sb) in cases.items():
+        multi = isinstance(sb, list)
         for tag, seq, lf in (("a", sa, a.flank),
                              ("b", sb, a.flank + (a.indel if case == "SAME_SITE_INDEL" else 0))):
             g = f"syn{case.lower().replace('_','')}{tag}"
             os.makedirs(a.out, exist_ok=True)
+            parts = seq if isinstance(seq, list) else [seq]
             with open(os.path.join(a.out, f"{g}.fna"), "w") as fh:
-                fh.write(f">{g}_ctg1\n")
-                for i in range(0, len(seq), 80):
-                    fh.write(seq[i:i + 80] + "\n")
+                for ci, part in enumerate(parts, 1):
+                    fh.write(f">{g}_ctg{ci}\n")
+                    for i in range(0, len(part), 80):
+                        fh.write(part[i:i + 80] + "\n")
             # 1-based inclusive, matching how the BED coordinates are read downstream
-            truth.write(f"{case}\t{g}\t{g}_ctg1\t{lf + 1}\t{lf + a.elem}\t{a.elem}\t{EXPECT[case]}\n")
+            # for a split target the element spans two contigs; record the FIRST contig's share,
+            # since a walk that recovers the whole element must cross the join to reach the rest
+            truth.write(f"{case}\t{g}\t{g}_ctg1\t{lf + 1}\t"
+                        f"{lf + (len(parts[0]) - lf if len(parts) > 1 else a.elem)}\t"
+                        f"{a.elem}\t{EXPECT[case]}\n")
     truth.close()
     print(f"[out] {2*len(cases)} synthetic genomes + truth.tsv in {a.out}")
     print(f"      element {a.elem:,} bp, flanks {a.flank:,} bp, cases: {', '.join(cases)}")

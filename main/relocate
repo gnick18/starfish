@@ -81,6 +81,15 @@ Optional:
                            (default: 50000)
 --growth            INT    factor the radius grows by each round.
                            (default: 4)
+--nointcov                 skip the independent interior-coverage check. that check
+                           re-aligns the called region with nucmer and requires the
+                           target to actually CARRY the element, separating a
+                           relocated Starship from a captain or repeat that merely
+                           aligns. mirrors insert's Insert_alignment_check, inverted:
+                           insert caps coverage in an EMPTY site, relocate floors it
+                           in a target COPY.
+--minintcov         FLT    min fraction of the called element the target must cover.
+                           (default: 0.5)
 --noflankcheck             skip the direct flank homology test. that test is what
                            separates a DIVERGED flank (same locus, drifted) from a
                            DIFFERENT one (a jump); without it, divergence past
@@ -91,6 +100,16 @@ Optional:
 --flankwin          INT    bp beyond the boundary compared. (default: 20000)
 --minflankaln       INT    aligned bp needed to call a flank homologous rather
                            than absent. (default: 1000)
+--nohop                    do not follow an element across an assembly join. joins are
+                           artifacts of sequencing, not element boundaries, so a walk
+                           that stops at one reports a boundary that does not exist --
+                           but a hop is attempted exactly where assemblies break, which
+                           is at repeats, so it is guarded rather than free.
+--maxhopplaces      INT    reject a hop whose landing chunk hits more than this many
+                           contigs in the target genome. a promiscuous landing is a
+                           repeat, not a join. (default: 3)
+--minhopconfirm     INT    chunks that must continue on the new contig before a hop is
+                           accepted. one landing is not a join. (default: 1)
 --maxgapchunks      INT    consecutive non-matching chunks the walk tolerates
                            before calling the run over. two copies of one
                            element differ internally -- that is cargo -- so
@@ -139,7 +158,14 @@ main: {
 		'startradius=i',
 		'growth=i',
 		'maxgapchunks=i',
+		'hop!',
+		'maxhopplaces=i',
+		'minhopconfirm=i',
 		'flankcheck!',
+		'intcov!',
+		'minintcov=s',
+		'nucmeropts=s',
+		'deltafilteropts=s',
 		'flankpid=i',
 		'flankwin=i',
 		'minflankaln=i',
@@ -148,7 +174,10 @@ main: {
 	Opts_check(\%opts);
 
 	# check dependencies
+	# nucmer et al are needed ONLY for the interior-coverage check, so require them only when it
+	# is enabled -- an optional feature must not hard-fail a run that switched it off.
 	my @commandlines = ("blastn");
+	push @commandlines, ("nucmer", "delta-filter", "show-coords") if ($opts{'intcov'});
 	Commandline_check(\@commandlines);
 
 	my ($minElementLength, $maxElementLength) = split/-/, $opts{'length'};
@@ -549,7 +578,7 @@ sub Call_breakpoints {
 				foreach my $side ('L', 'R') {
 					$try{$side} = Walk_side($bySide{$captainID}{$side}, $hits, $chunks, $tContig,
 						$chunkSize, $maxJump, $contigLength, $opts->{'nSteps'}, $ambiguous,
-						$cand, $tGenome, $SEP, $opts->{'maxgapchunks'});
+						$cand, $tGenome, $SEP, $opts->{'maxgapchunks'}, $opts->{'maxhopplaces'}, $opts->{'minhopconfirm'});
 				}
 				my $run = $try{'L'}->{'nColinear'} + $try{'R'}->{'nColinear'};
 				if (not defined $bestRun or $run > $bestRun) {
@@ -601,6 +630,11 @@ sub Call_breakpoints {
 				} elsif ($r->{'stopReason'} eq 'assembly_gap') {
 					$sideCall{$side} = 'UNSCORABLE';
 					push @warn, "${side}:assembly_gap";
+				} elsif ($r->{'stopReason'} eq 'assembly_join') {
+					# the element continues on the next contig of this genome: the walk was cut off
+					# by the assembly, so this edge is a LOWER BOUND, not a boundary
+					$sideCall{$side} = 'UNSCORABLE';
+					push @warn, sprintf("%s:truncated_by_assembly_join(%d_chunks_continue)", $side, $r->{'hopContinues'});
 				} elsif ($r->{'stopReason'} eq 'tiling_limit') {
 					$sideCall{$side} = 'CO_LINEAR';
 					push @warn, "${side}:tiling_limit";
@@ -662,8 +696,23 @@ sub Call_breakpoints {
 			# turning up in a different genomic context -- a real observation about the gene, and
 			# not an element boundary. Roughly half of all captain-bearing loci carry nothing but
 			# the captain, so this population is large and must be named rather than absorbed.
+			# independent coverage check before a relocation call stands
+			my $intCov = -1;
+			if ($opts->{'intcov'} && ($siteCall eq 'DIFFERENT_SITE' || $siteCall eq 'DIFFERENT_SITE_WEAK')) {
+				my $sSeq = $assemblies->{$srcGenome}->{$srcContig};
+				my $tSeq = $assemblies->{$tGenome}->{$tContig};
+				$tSeq = Load_contig($opts->{'paths'}->{$tGenome}, $tContig) if (not defined $tSeq);
+				($intCov) = Interior_coverage($sSeq, $srcLeft, $srcRight, $tSeq, $tgtLo, $tgtHi,
+					$opts, "$opts->{'outdir'}/$opts->{'prefix'}.ic");
+			}
+
 			my $elementCall = $siteCall;
-			if ($siteCall eq 'DIFFERENT_SITE') {
+			if ($intCov >= 0 && $intCov < $opts->{'minintcov'}
+			    && ($siteCall eq 'DIFFERENT_SITE' || $siteCall eq 'DIFFERENT_SITE_WEAK')) {
+				# the target does not carry enough of the element to be a copy of it
+				$elementCall = 'PARTIAL_COPY';
+				push @warn, sprintf("interior_coverage_%.2f_below_%.2f", $intCov, $opts->{'minintcov'});
+			} elsif ($siteCall eq 'DIFFERENT_SITE') {
 				if ($sharedSpan < $minElementLength) {
 					$elementCall = 'CAPTAIN_ONLY';
 					push @warn, "shared_span_below_length_min";
@@ -715,9 +764,12 @@ sub Call_breakpoints {
 				elsewhereR  => $res{'R'}->{'elsewhereBeyond'},
 				flankAlnL   => ($flankAln{'L'} || 0),
 				flankAlnR   => ($flankAln{'R'} || 0),
+				nHopsL      => $res{'L'}->{'nHops'},
+				nHopsR      => $res{'R'}->{'nHops'},
 				refinedL    => (defined $refL) ? 1 : 0,
 				refinedR    => (defined $refR) ? 1 : 0,
 				capAnchors  => $nCapCands,
+				intCov      => ($intCov >= 0 ? sprintf("%.3f", $intCov) : '.'),
 				sideCallL   => $sideCall{'L'},
 				sideCallR   => $sideCall{'R'},
 				siteCall    => $siteCall,
@@ -735,15 +787,19 @@ sub Walk_side {
 	# Walk chunks outward from the captain on one side and find where co-linearity with one
 	# target contig stops. Co-linear means: consecutive chunks land on that contig, in consistent
 	# order, in one orientation, with target gaps no larger than --maxjump.
-	my ($sideChunks, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $nSteps, $ambiguous, $capHit, $tGenome, $SEP, $maxGapChunks) = @_;
+	my ($sideChunks, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $nSteps, $ambiguous, $capHit, $tGenome, $SEP, $maxGapChunks, $maxHopPlaces, $minHopConfirm) = @_;
+	$maxHopPlaces = 3 if (not defined $maxHopPlaces);
+	$minHopConfirm = 1 if (not defined $minHopConfirm);
 	$maxGapChunks = 0 if (not defined $maxGapChunks);
-	my %out = (nColinear => 0, colinearBeyond => 0, elsewhereBeyond => 0, absentBeyond => 0,
+	my %out = (nColinear => 0, colinearBeyond => 0, elsewhereBeyond => 0, absentBeyond => 0, hopContinues => 0, nHops => 0, contigs => [],
 	           srcEdge => undef, tgtEdge => undef, stopReason => 'break');
 	return(\%out) if (not defined $sideChunks);
 
 	my @ks = sort {$a <=> $b} keys %{$sideChunks};
 	my ($prevLo, $prevHi, $prevStrand);
 	($prevLo, $prevHi, $prevStrand) = @{$capHit}[0,1,2] if (defined $capHit);
+	my $curContig = $tContig;
+	my $curRoom = 1e9;
 	my $n = 0;
 	my $broke = 0;
 	my $hitGap = 0;
@@ -756,7 +812,74 @@ sub Walk_side {
 			$hitGap = 1; # assembly gap in the source: we cannot tell a break from missing sequence
 			last;
 		}
-		my $cands = (exists $hits->{$chunkID}) ? $hits->{$chunkID}->{$tContig} : undef;
+		my $cands = (exists $hits->{$chunkID}) ? $hits->{$chunkID}->{$curContig} : undef;
+
+		# GUARDED CONTIG HOP. An assembly join is an artifact of sequencing, not a property of the
+		# element, so a walk that stops at one reports a boundary that does not exist. Where the
+		# element genuinely continues on the next contig, follow it.
+		#
+		# Three guards, all required, because an unguarded hop would wander onto paralogues:
+		#   1. the CURRENT contig must have actually RUN OUT -- the last hit sits within one chunk
+		#      of its end. A hop is only licensed by missing sequence, never by missing homology.
+		#   2. the candidate contig must be in the SAME target genome.
+		#   3. the landing must sit within one chunk of the NEW contig's own edge, so the two
+		#      contigs abut at the join rather than the walk jumping into the middle of one.
+		# The hop is recorded per walk, so any boundary resting on one is auditable.
+		if (not defined $cands && defined $prevStrand && $curRoom < $chunkSize) {
+			my $anyHit = (exists $hits->{$chunkID}) ? $hits->{$chunkID} : undef;
+			if (defined $anyHit) {
+				foreach my $c (sort keys %{$anyHit}) {
+					next if ($c eq $curContig);
+					my ($cg) = split/\Q$SEP\E/, $c;
+					next if ($cg ne $tGenome);
+					next if (not defined $contigLength->{$c});
+					foreach my $h (@{$anyHit->{$c}}) {
+						my ($hLo, $hHi, $hStrand, undef, undef, $hLen) = @{$h};
+						next if ($hLen < 0.5 * $chunkSize);
+						my $atStart = ($hLo <= $chunkSize);
+						my $atEnd   = ($contigLength->{$c} - $hHi <= $chunkSize);
+						next if (!$atStart && !$atEnd);
+
+						# GUARD 1 -- REPEATS. Assemblies break AT repeats; that is largely why they
+						# break. So a hop is attempted exactly where sequence is least unique, and a
+						# single chunk landing at a contig edge can easily be a repeat shared by many
+						# loci. Require the landing chunk to be reasonably specific: reject if it
+						# also hits many other places in this genome.
+						my $nPlaces = 0;
+						foreach my $oc (keys %{$anyHit}) {
+							my ($ocg) = split/\Q$SEP\E/, $oc;
+							$nPlaces++ if ($ocg eq $tGenome);
+						}
+						next if ($nPlaces > $maxHopPlaces);
+
+						# GUARD 2 -- CONFIRMATION. One chunk is not a join. Require the NEXT chunks
+						# to continue on the same new contig, so the hop rests on a run rather than
+						# on a single ambiguous landing.
+						my $confirm = 0;
+						foreach my $k2 (@ks) {
+							next if ($k2 <= $k || $k2 > $k + 3);
+							my $cid2 = $sideChunks->{$k2};
+							next if (not exists $hits->{$cid2});
+							next if (not exists $hits->{$cid2}->{$c});
+							foreach my $h2 (@{$hits->{$cid2}->{$c}}) {
+								if ($h2->[5] >= 0.5 * $chunkSize) { $confirm++; last; }
+							}
+						}
+						next if ($confirm < $minHopConfirm);
+
+						$curContig = $c;
+						$curRoom = $atStart ? $contigLength->{$c} - $hHi : $hLo;
+						($prevLo, $prevHi, $prevStrand) = ($hLo, $hHi, $hStrand);
+						$out{'nHops'}++;
+						push @{$out{'contigs'}}, $c;
+						$cands = $anyHit->{$c};
+						last;
+					}
+					last if (defined $cands && $curContig eq $c);
+				}
+			}
+		}
+
 		if (not defined $cands) {
 			# TOLERATE A SHORT GAP. Two copies of one element differ INTERNALLY -- that is cargo,
 			# and it is the phenomenon under study. Breaking at the first missing chunk stops the
@@ -796,6 +919,8 @@ sub Walk_side {
 		}
 		my ($sLo, $sHi, $sStrand) = @{$h};
 		($prevLo, $prevHi, $prevStrand) = ($sLo, $sHi, $sStrand);
+		$curRoom = defined $contigLength->{$curContig}
+		         ? (($sStrand eq '+') ? $contigLength->{$curContig} - $sHi : $sLo) : 1e9;
 		$gapRun = 0;
 		$n++;
 		$lastK = $k;
@@ -810,6 +935,50 @@ sub Walk_side {
 	}
 
 	$out{'nColinear'} = $n;
+
+	# ASSEMBLY JOINS ARE NOT ELEMENT BOUNDARIES.
+	#
+	# The walk is locked to ONE target contig. When the target's copy spans an assembly join --
+	# routine in draft genomes -- the walk stops at the join and reports it as the element edge.
+	# Observed directly: a walk stopped at chunk 13 while chunks 13-17 marched consecutively along
+	# a DIFFERENT contig of the same target genome (257,638 -> 262,631 -> 275,743 -> 280,191 ->
+	# 285,190, full-length HSPs). 55 kb of element, present in the very genome being compared,
+	# unreachable because it sat past a contig break.
+	#
+	# This is distinct from the up-front contiguity check, which rejects genomes whose contigs are
+	# too short overall; these targets pass that comfortably. An element straddling a join in an
+	# otherwise good assembly is invisible to any N50 filter.
+	#
+	# So: if the stop was because the TARGET CONTIG RAN OUT (not because homology ran out), and
+	# the following chunks land contiguously on another contig of the same genome, record that the
+	# walk was truncated by the assembly rather than by the element. The guard matters -- it must
+	# be a genuine contig-edge stop, or the walk could wander onto a paralogue.
+	if ($broke && defined $prevLo && defined $contigLength->{$tContig}) {
+		my $room = ($prevStrand eq '+') ? $contigLength->{$tContig} - $prevHi : $prevLo;
+		if ($room < 2 * $chunkSize) {
+			my ($cont, $seen) = (0, 0);
+			foreach my $k (@ks) {
+				next if ($k <= $lastK || $k > $lastK + 4);
+				my $chunkID = $sideChunks->{$k};
+				next if (not exists $hits->{$chunkID});
+				foreach my $c (keys %{$hits->{$chunkID}}) {
+					next if ($c eq $tContig);
+					my ($cg) = split/\Q$SEP\E/, $c;
+					next if ($cg ne $tGenome);
+					foreach my $h (@{$hits->{$chunkID}->{$c}}) {
+						$cont++ if ($h->[5] >= 0.5 * $chunkSize);   # a full-length continuation
+						last;
+					}
+					$seen = 1;
+					last;
+				}
+			}
+			if ($cont >= 2 && $out{'nHops'} == 0) {
+				$out{'stopReason'} = 'assembly_join';
+				$out{'hopContinues'} = $cont;
+			}
+		}
+	}
 
 	# Why did the walk stop? Tiling stops early on the SOURCE side when the source contig ends,
 	# and stops at --length max otherwise; those are opposite conclusions.
@@ -961,6 +1130,73 @@ sub Flank_homology {
 	return ($aln, $best);
 }
 
+sub Interior_coverage {
+	# INDEPENDENT VALIDATION, mirroring starfish insert's Insert_alignment_check.
+	#
+	# The chunk walk both FINDS the candidate and, until now, was the only evidence for it. insert
+	# does not work that way: it finds a boundary by blastn and then re-aligns the whole region
+	# with nucmer, requiring the coverage to agree before the call stands. That is a second
+	# opinion rather than a re-reading of the first.
+	#
+	# The test inverts between the two modules. insert requires the element to be ABSENT from the
+	# empty site (--insertcov caps coverage at 0.25). relocate requires it to be PRESENT in the
+	# target copy (--minintcov floors it), because a target sharing only a fraction of the element
+	# is not carrying a copy -- it is carrying the captain, or a repeat, and its "boundary" is the
+	# edge of that fragment rather than of an element.
+	#
+	# Grant: "we can also require a min amount of internal hits to separate out starship from
+	# captain only alignment." A COVERAGE FRACTION is the better form of that than a chunk count:
+	# it scales with element size, it does not depend on where the chunk grid happens to fall, and
+	# it is the same quantity insert already reasons about.
+	my ($srcSeq, $sB, $sE, $tgtSeq, $tB, $tE, $opts, $tmp) = @_;
+	return (-1) if (!defined $srcSeq || !defined $tgtSeq || !defined $tB || !defined $tE);
+	($tB, $tE) = ($tE, $tB) if ($tB > $tE);
+	my $len = $sE - $sB + 1;
+	return (-1) if ($len < 500 || $tE - $tB < 500);
+
+	my ($Q) = Open_FH("${tmp}.icq.fna");
+	print $Q ">src
+", substr($srcSeq, $sB - 1, $len), "
+"; close($Q);
+	my ($S) = Open_FH("${tmp}.ics.fna");
+	print $S ">tgt
+", substr($tgtSeq, $tB - 1, $tE - $tB + 1), "
+"; close($S);
+
+	my $pre = "${tmp}.ic";
+	my $rc = system("nucmer $opts->{'nucmeropts'} -p $pre ${tmp}.ics.fna ${tmp}.icq.fna 2>/dev/null");
+	my $cov = -1;
+	if ($rc == 0 && -s "$pre.delta") {
+		system("delta-filter $opts->{'deltafilteropts'} -i $opts->{'pid'} $pre.delta > $pre.filt.delta 2>/dev/null");
+		my $out = `show-coords -H -T -l -c $pre.filt.delta 2>/dev/null`;
+		# union of covered QUERY intervals, so overlapping HSPs are not double counted -- the
+		# reason to do this rather than sum lengths is that repeats produce stacked alignments
+		my @iv;
+		foreach my $line (split/
+/, ($out // "")) {
+			my @f = split/	/, $line;
+			next if (scalar @f < 4);
+			my ($a, $b) = ($f[2], $f[3]);
+			($a, $b) = ($b, $a) if ($a > $b);
+			push @iv, [$a, $b];
+		}
+		if (scalar @iv > 0) {
+			@iv = sort { $a->[0] <=> $b->[0] } @iv;
+			my ($tot, $cs, $ce) = (0, $iv[0][0], $iv[0][1]);
+			foreach my $i (@iv) {
+				if ($i->[0] > $ce) { $tot += $ce - $cs + 1; ($cs, $ce) = @{$i}; }
+				elsif ($i->[1] > $ce) { $ce = $i->[1]; }
+			}
+			$tot += $ce - $cs + 1;
+			$cov = $tot / $len;
+		} else {
+			$cov = 0;
+		}
+	}
+	unlink("${tmp}.icq.fna", "${tmp}.ics.fna", "$pre.delta", "$pre.filt.delta");
+	return ($cov);
+}
+
 sub Refine_boundary {
 	# PASS 2. The chunk walk is a COARSE bracket: it says which chunk the shared block ends in, so
 	# its resolution is --chunk no matter how precisely the HSP inside that chunk is reported. The
@@ -1070,10 +1306,10 @@ sub Print_viz {
 sub Print_stats {
 	my ($calls, $outfile, $minElementLength, $maxElementLength) = @_;
 	my ($OUT) = Open_FH($outfile);
-	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\tflankAlnL\tflankAlnR\trefinedL\trefinedR\tcapAnchors\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\n";
+	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\tflankAlnL\tflankAlnR\tnHopsL\tnHopsR\trefinedL\trefinedR\tcapAnchors\tintCov\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\n";
 	my %tally;
 	foreach my $c (@{$calls}) {
-		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'flankAlnL'}, $c->{'flankAlnR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}), "\n";
+		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'flankAlnL'}, $c->{'flankAlnR'}, $c->{'nHopsL'}, $c->{'nHopsR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'intCov'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}), "\n";
 		$tally{$c->{'elementCall'}}++;
 	}
 	close($OUT);
@@ -1149,8 +1385,16 @@ sub Opts_check {
 	# the one default taken from synthetic rather than real data: a cargo block larger than 30 kb
 	# will still stop the walk, and the real element-size median is 33,764 bp.
 	$opts->{'maxgapchunks'} = 6 if (not defined $opts->{'maxgapchunks'});
+	$opts->{'hop'} = 1 if (not defined $opts->{'hop'});
+	$opts->{'maxhopplaces'} = 3 if (not defined $opts->{'maxhopplaces'});
+	$opts->{'minhopconfirm'} = 1 if (not defined $opts->{'minhopconfirm'});
+	$opts->{'maxhopplaces'} = 0 if (!$opts->{'hop'});
 	$opts->{'flankcheck'} = 1 if (not defined $opts->{'flankcheck'});
 	$opts->{'flankpid'} = 70 if (not defined $opts->{'flankpid'});
+	$opts->{'intcov'} = 1 if (not defined $opts->{'intcov'});
+	$opts->{'minintcov'} = 0.5 if (not defined $opts->{'minintcov'});
+	$opts->{'nucmeropts'} = '--mum' if (not defined $opts->{'nucmeropts'});
+	$opts->{'deltafilteropts'} = '-m -l 1000' if (not defined $opts->{'deltafilteropts'});
 	$opts->{'flankwin'} = 20000 if (not defined $opts->{'flankwin'});
 	$opts->{'minflankaln'} = 1000 if (not defined $opts->{'minflankaln'});
 	# megablast, NOT insert's dc-megablast. dc-megablast's discontiguous seeding buys sensitivity
