@@ -46,7 +46,13 @@ Required, with defaults:
 --length            I-I    min-max element length. bounds how far chunks are
                            tiled from the captain.
                            (default: 15000-800000)
---pid               INT    min perc identity of alignments in blastn.
+--pid               INT    min perc identity two copies must share to count as the
+                           SAME element. This is the main knob for what question is
+                           being asked: ~95+ for recent copies within a population,
+                           ~90 (default) within a species, 75-85 across species or
+                           genera where elements have diverged. Below 90 the search
+                           task switches to dc-megablast automatically, since
+                           megablast cannot see matches there.
                            (default: 90)
 --hsp               INT    min alignment length for blastn.
                            (in bp; default: 1000. do NOT lower it to chase
@@ -63,10 +69,12 @@ Required, with defaults:
                            to call a site SAME_SITE rather than DIFFERENT_SITE.
                            (default: 10000)
 --blastopts         STR    options to pass to blastn.
-                           (default: '-task megablast -evalue 0.0001
-                           -max_target_seqs 1000000'. use dc-megablast if
-                           searching across genera, where identity falls
-                           below the --pid floor)
+                           (default: '-task dc-megablast -evalue 0.0001
+                           -max_target_seqs 1000000', matching starfish insert:
+                           search sensitively, filter with --pid afterward.
+                           megablast is ~7x faster and adequate WITHIN a species,
+                           but cannot seed on diverged copies, so it would report
+                           fewer relocations than insert finds on the same input.)
 Optional:
 --norefine                 skip the base-resolution refinement pass. the chunk walk alone
                            resolves boundaries only to --chunk, which is the same order as
@@ -108,8 +116,13 @@ Optional:
 --maxhopplaces      INT    reject a hop whose landing chunk hits more than this many
                            contigs in the target genome. a promiscuous landing is a
                            repeat, not a join. (default: 3)
---minhopconfirm     INT    chunks that must continue on the new contig before a hop is
-                           accepted. one landing is not a join. (default: 1)
+--minhopconfirm     INT    chunks that must continue on the new contig, CO-LINEARLY and
+                           in one orientation, before a hop is accepted. one landing is
+                           not a join, and a chimeric contig will not march along a
+                           diagonal. (default: 1)
+                           A hop is also rejected outright when more than one contig in
+                           the target genome qualifies as a continuation: a real join
+                           has ONE, and several is what a repeat looks like from here.
 --maxgapchunks      INT    consecutive non-matching chunks the walk tolerates
                            before calling the run over. two copies of one
                            element differ internally -- that is cargo -- so
@@ -791,7 +804,7 @@ sub Walk_side {
 	$maxHopPlaces = 3 if (not defined $maxHopPlaces);
 	$minHopConfirm = 1 if (not defined $minHopConfirm);
 	$maxGapChunks = 0 if (not defined $maxGapChunks);
-	my %out = (nColinear => 0, colinearBeyond => 0, elsewhereBeyond => 0, absentBeyond => 0, hopContinues => 0, nHops => 0, contigs => [],
+	my %out = (nColinear => 0, colinearBeyond => 0, elsewhereBeyond => 0, absentBeyond => 0, hopContinues => 0, nHops => 0, contigs => [], hopRejectedAmbiguous => 0,
 	           srcEdge => undef, tgtEdge => undef, stopReason => 'break');
 	return(\%out) if (not defined $sideChunks);
 
@@ -854,18 +867,51 @@ sub Walk_side {
 
 						# GUARD 2 -- CONFIRMATION. One chunk is not a join. Require the NEXT chunks
 						# to continue on the same new contig, so the hop rests on a run rather than
-						# on a single ambiguous landing.
-						my $confirm = 0;
+						# on a single ambiguous landing. Confirmation must also be CO-LINEAR: a
+						# chimeric contig carries element sequence joined to something unrelated,
+						# and its continuation will not march along a diagonal.
+						my ($confirm, $prevC) = (0, undef);
 						foreach my $k2 (@ks) {
 							next if ($k2 <= $k || $k2 > $k + 3);
 							my $cid2 = $sideChunks->{$k2};
 							next if (not exists $hits->{$cid2});
 							next if (not exists $hits->{$cid2}->{$c});
 							foreach my $h2 (@{$hits->{$cid2}->{$c}}) {
-								if ($h2->[5] >= 0.5 * $chunkSize) { $confirm++; last; }
+								next if ($h2->[5] < 0.5 * $chunkSize);
+								next if ($h2->[2] ne $hStrand);              # same orientation
+								if (defined $prevC) {
+									my $step = ($hStrand eq '+') ? $h2->[0] - $prevC : $prevC - $h2->[1];
+									next if (abs($step - $chunkSize) > $maxJump);   # on the diagonal
+								}
+								$prevC = ($hStrand eq '+') ? $h2->[1] : $h2->[0];
+								$confirm++;
+								last;
 							}
 						}
 						next if ($confirm < $minHopConfirm);
+
+						# GUARD 3 -- RECIPROCITY / AMBIGUITY. A genuine assembly join has ONE
+						# continuation. If several contigs in this genome qualify equally, the join
+						# is ambiguous and the walk would be choosing arbitrarily -- which is what a
+						# repeat looks like from here. Reject rather than pick.
+						my $rivals = 0;
+						foreach my $oc (keys %{$anyHit}) {
+							next if ($oc eq $curContig || $oc eq $c);
+							my ($ocg) = split/\Q$SEP\E/, $oc;
+							next if ($ocg ne $tGenome);
+							next if (not defined $contigLength->{$oc});
+							foreach my $oh (@{$anyHit->{$oc}}) {
+								next if ($oh->[5] < 0.5 * $chunkSize);
+								my $oStart = ($oh->[0] <= $chunkSize);
+								my $oEnd   = ($contigLength->{$oc} - $oh->[1] <= $chunkSize);
+								$rivals++ if ($oStart || $oEnd);
+								last;
+							}
+						}
+						if ($rivals > 0) {
+							$out{'hopRejectedAmbiguous'}++;
+							next;
+						}
 
 						$curContig = $c;
 						$curRoom = $atStart ? $contigLength->{$c} - $hHi : $hLo;
@@ -1397,13 +1443,54 @@ sub Opts_check {
 	$opts->{'deltafilteropts'} = '-m -l 1000' if (not defined $opts->{'deltafilteropts'});
 	$opts->{'flankwin'} = 20000 if (not defined $opts->{'flankwin'});
 	$opts->{'minflankaln'} = 1000 if (not defined $opts->{'minflankaln'});
-	# megablast, NOT insert's dc-megablast. dc-megablast's discontiguous seeding buys sensitivity
-	# BELOW ~90% identity, which is pointless here because --pid already filters at 90 and relocate
-	# is run within a genus. Measured on an identical query and database: megablast 4s / 16,255 HSPs
-	# against dc-megablast 30s / 15,750 -- 7.5x faster and slightly MORE sensitive at this threshold.
-	# Raise it back to dc-megablast if you ever run across genera.
-	$opts->{'blastopts'} = '-task megablast -evalue 0.0001 -max_target_seqs 1000000' if (not defined $opts->{'blastopts'});
+	# MATCHES `insert`: dc-megablast, always sensitive, filter afterward with --pid.
+	#
+	# An earlier version defaulted to megablast, which measured 7.5x faster on an identical query
+	# and database (4s / 16,255 HSPs against 30s / 15,750) and slightly MORE sensitive there. But
+	# that test ran within ONE closely-related genus, which is the case where megablast's exact
+	# seeding is adequate; across diverged genomes it finds less than dc-megablast even when the
+	# aligned portion would clear --pid, because it cannot seed at all.
+	#
+	# The failure that would cause is the worst kind available here: relocate would report FEWER
+	# copies than insert finds on the same input, and it would look like an absence of relocation
+	# rather than a search that could not see it. A module that quietly finds less than the one it
+	# sits beside is not defensible, and speed is the wrong thing to buy with that risk.
+	#
+	# Users who know their genomes are closely related can pass --blastopts '-task megablast ...'
+	# and take the 7x.
+	$opts->{'blastopts'} = '-task dc-megablast -evalue 0.0001 -max_target_seqs 1000000' if (not defined $opts->{'blastopts'});
 	usage("\nError: --length must be formatted as <int>-<int>\n") if ($opts->{'length'} !~ m/^\d+-\d+$/);
+
+	# --pid IS THE "HOW SIMILAR CAN TWO COPIES BE AND STILL BE THE SAME STARSHIP" KNOB, and one
+	# value does not suit every question. Recent copies within a species sit near 100%; copies
+	# across species or genera are far more diverged, and a user asking whether an element has
+	# moved between distant hosts needs a lower floor than one asking within a population.
+	#
+	# TWO COUPLINGS THAT SILENTLY BREAK IF THE USER ONLY CHANGES --pid:
+	#
+	# 1. megablast cannot find matches much below ~90% identity -- its seeding is exact-match. So
+	#    --pid 75 with the default task returns almost nothing and looks like "no copies exist"
+	#    rather than "the wrong search was used". dc-megablast uses discontiguous seeds and is the
+	#    right tool below 90%, at roughly 7x the runtime. Switch automatically, and say so.
+	if ($opts->{'pid'} < 90 && $opts->{'blastopts'} =~ m/-task\s+megablast(?!\S)/) {
+		$opts->{'blastopts'} =~ s/-task\s+megablast/-task dc-megablast/;
+		print "NOTE --pid $opts->{'pid'} is below 90, so the search task was switched from megablast\n";
+		print "     to dc-megablast. megablast seeds on exact matches and finds little below ~90%\n";
+		print "     identity, which would look like an absence of copies rather than a search that\n";
+		print "     could not see them. Expect roughly 7x the runtime. Override with --blastopts.\n\n";
+	}
+	# 2. the flank homology test must be MORE permissive than the element search, not less. Its job
+	#    is to detect residual homology in a flank that has DRIFTED past the element threshold; if
+	#    it were run at or above --pid it could not see the very drift it exists to catch, and
+	#    every diverged same-site flank would read as a jump.
+	if ($opts->{'flankpid'} >= $opts->{'pid'}) {
+		my $new = $opts->{'pid'} - 20;
+		$new = 60 if ($new < 60);
+		print "NOTE --flankpid ($opts->{'flankpid'}) was >= --pid ($opts->{'pid'}), which would make the\n";
+		print "     flank test blind to exactly the drift it exists to detect -- a same-locus flank\n";
+		print "     that has diverged past --pid would read as a jump. Lowered to $new.\n\n";
+		$opts->{'flankpid'} = $new;
+	}
 	usage("\nError: --hsp must be at least as long as --chunk is short; --hsp cannot exceed --chunk\n") if ($opts->{'hsp'} > $opts->{'chunk'});
 	usage("\nError: the separator cannot be a character found in a genomeID\n") if ($opts->{'separator'} eq ':');
 }
