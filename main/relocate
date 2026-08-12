@@ -49,10 +49,13 @@ Required, with defaults:
 --pid               INT    min perc identity of alignments in blastn.
                            (default: 90)
 --hsp               INT    min alignment length for blastn.
-                           (in bp; default: 1000)
+                           (in bp; default: 1000. do NOT lower it to chase
+                           sensitivity -- measured, 500 and 300 both REDUCE
+                           recovery, because permissive HSPs create spurious
+                           flank homology that reads as same-site)
 --maxjump           INT    max bp between where two consecutive chunks land in a
                            target before the run is no longer co-linear.
-                           (default: 3 x --chunk)
+                           (default: 6 x --chunk; measured floor, see Opts_check)
 --minanchor         INT    min consecutive co-linear chunks on the captain side
                            required before a target is considered to carry a copy.
                            (default: 2)
@@ -315,6 +318,10 @@ blastn                 $opts{blastopts}\n\n";
 	########################################
 	#### OUTPUT ############################
 	########################################
+
+	my $vizFile  = "$opts{'outdir'}/$opts{'prefix'}.relocate.viz.bed";
+	my $listFile = "$opts{'outdir'}/$opts{'prefix'}.relocate.viz.list";
+	Print_viz($calls, $capCoords, $vizFile, $listFile, $opts{'separator'});
 
 	my $statsFile = "$opts{'outdir'}/$opts{'prefix'}.relocate.stats";
 	my $bedFile   = "$opts{'outdir'}/$opts{'prefix'}.relocate.bed";
@@ -958,6 +965,67 @@ sub Refine_boundary {
 	return ($bestQ, $bestS, $bestLen ? $bestLen : 0);
 }
 
+sub Print_viz {
+	# Emit input for `starfish locus-viz --mode element`, so every locus where an element was found
+	# with DIFFERING flanks can be drawn as a synteny schematic -- the same picture starfish already
+	# makes for insertions and empty sites, pointed at relocations.
+	#
+	# No new plotting code: locus-viz aligns the loci and draws them with gggenomes, and it reads
+	# the standard starfish BED. What it needs is a region per copy carrying a 'cap'-tagged feature,
+	# with the element extent taken from the region's outermost features (Parse_known_elements ->
+	# Parse_region_boundaries). That is the shape `insert` already writes, so relocate writes it too.
+	#
+	# Both the SOURCE locus and every target copy are emitted, so a single figure shows the element
+	# in its original context and at each site it was found in, with the flanks that differ.
+	my ($calls, $capCoords, $bedFile, $listFile, $SEP) = @_;
+	my ($BED) = Open_FH($bedFile);
+	my ($LST) = Open_FH($listFile);
+	my (%seenRegion, %byCaptain);
+	foreach my $c (@{$calls}) {
+		next if ($c->{'elementCall'} ne 'DIFFERENT_SITE' && $c->{'elementCall'} ne 'DIFFERENT_SITE_WEAK');
+		push @{$byCaptain{$c->{'captainID'}}}, $c;
+	}
+	my $n = 0;
+	foreach my $captainID (nsort keys %byCaptain) {
+		my @cs = @{$byCaptain{$captainID}};
+		my ($srcGenome, $srcContig, $capBegin, $capEnd, $capStrand) = @{$capCoords->{$captainID}};
+
+		# the source locus, once
+		my $srcID = "${captainID}|src";
+		if (not exists $seenRegion{$srcID}) {
+			my ($b, $e) = ($cs[0]->{'srcBegin'}, $cs[0]->{'srcEnd'});
+			print $BED join("\t", $srcContig, $b, $b, "${srcID}_beg", 'relocate', $capStrand, $srcID), "\n";
+			print $BED join("\t", $srcContig, $capBegin, $capEnd, $captainID, 'cap', $capStrand, $srcID), "\n";
+			print $BED join("\t", $srcContig, $e, $e, "${srcID}_end", 'relocate', $capStrand, $srcID), "\n";
+			print $LST "$srcID\n";
+			$seenRegion{$srcID} = 1;
+			$n++;
+		}
+		# every target copy
+		foreach my $c (@cs) {
+			next if ($c->{'tgtBegin'} eq '.' || $c->{'tgtEnd'} eq '.');
+			my $tID = "${captainID}|$c->{'tgtGenome'}";
+			next if (exists $seenRegion{$tID});
+			my ($tb, $te) = ($c->{'tgtBegin'}, $c->{'tgtEnd'});
+			($tb, $te) = ($te, $tb) if ($tb > $te);
+			# the target's captain position is not tracked separately; the copy's own edge stands in
+			# so locus-viz has the 'cap' anchor it requires to define the region
+			my $capLen = $capEnd - $capBegin;
+			print $BED join("\t", $c->{'tgtContig'}, $tb, $tb, "${tID}_beg", 'relocate', $c->{'srcStrand'}, $tID), "\n";
+			print $BED join("\t", $c->{'tgtContig'}, $tb, $tb + $capLen, "${tID}_cap", 'cap', $c->{'srcStrand'}, $tID), "\n";
+			print $BED join("\t", $c->{'tgtContig'}, $te, $te, "${tID}_end", 'relocate', $c->{'srcStrand'}, $tID), "\n";
+			print $LST "$tID\n";
+			$seenRegion{$tID} = 1;
+			$n++;
+		}
+	}
+	close($BED); close($LST);
+	print "$n loci written to $bedFile for `starfish locus-viz --mode element`\n";
+	print "  starfish locus-viz -m element -a <assembly.tsv> -b $bedFile -l $listFile \\\n";
+	print "                     -A minimap2 -U 20000 -D 20000 -x <prefix> -o <outdir>\n"
+		if ($n > 0);
+}
+
 sub Print_stats {
 	my ($calls, $outfile, $minElementLength, $maxElementLength) = @_;
 	my ($OUT) = Open_FH($outfile);
@@ -1023,14 +1091,23 @@ sub Opts_check {
 	$opts->{'length'} = '15000-800000' if (not defined $opts->{'length'});
 	$opts->{'pid'} = 90 if (not defined $opts->{'pid'});
 	$opts->{'hsp'} = 1000 if (not defined $opts->{'hsp'});
-	$opts->{'maxjump'} = 3 * $opts->{'chunk'} if (not defined $opts->{'maxjump'});
+	# 6 x chunk, not 3. Real elements carry internal structural variation larger than 15 kb, and a
+	# tighter window rejects chunks that plainly hit the target: measured on the oryzae fixture, a
+	# walk accepted 8 of 14 chunks that all had >=1 kb HSPs on the target contig. Raising the window
+	# took distal-edge error from 19,074 bp to 7,224 bp, and it SATURATES there -- 60 kb and 120 kb
+	# give the same answer as 30 kb, so this is a floor in the data rather than a fitted value.
+	$opts->{'maxjump'} = 6 * $opts->{'chunk'} if (not defined $opts->{'maxjump'});
 	$opts->{'minanchor'} = 2 if (not defined $opts->{'minanchor'});
 	$opts->{'minflank'} = 10000 if (not defined $opts->{'minflank'});
 	$opts->{'refine'} = 1 if (not defined $opts->{'refine'});
 	$opts->{'refinewin'} = 15000 if (not defined $opts->{'refinewin'});
 	$opts->{'startradius'} = 50000 if (not defined $opts->{'startradius'});
 	$opts->{'growth'} = 4 if (not defined $opts->{'growth'});
-	$opts->{'maxgapchunks'} = 2 if (not defined $opts->{'maxgapchunks'});
+	# 6 chunks = 30 kb of internal difference crossed. Set from the synthetic cargo case, where 2
+	# left a real relocation called SAME_SITE and 6 recovered the boundary to 1 bp. NOTE this is
+	# the one default taken from synthetic rather than real data: a cargo block larger than 30 kb
+	# will still stop the walk, and the real element-size median is 33,764 bp.
+	$opts->{'maxgapchunks'} = 6 if (not defined $opts->{'maxgapchunks'});
 	$opts->{'flankcheck'} = 1 if (not defined $opts->{'flankcheck'});
 	$opts->{'flankpid'} = 70 if (not defined $opts->{'flankpid'});
 	$opts->{'flankwin'} = 20000 if (not defined $opts->{'flankwin'});
