@@ -155,6 +155,12 @@ Optional:
                            diagonal before it is believed. one matching chunk is
                            a coincidence; paralogues supply plenty.
                            (default: --minanchor)
+--maxresumegap      INT    max bp the resumption scan may look ahead, on the SOURCE
+                           and TARGET side alike. 100 kb crosses the median nested
+                           block (98 kb) without letting the scan run to the end of
+                           the tiling -- given enough chunks SOME diagonal always
+                           survives the confirmation rule by chance.
+                           (default: 100000)
 --maxresumes        INT    cap on resumptions per side, so an element cannot be
                            assembled from unlimited small fragments -- which is
                            what a repeat-rich genome looks like from the walk.
@@ -232,6 +238,7 @@ main: {
 		'resume!',
 		'resumeanchor=i',
 		'maxresumes=i',
+		'maxresumegap=i',
 		'hop!',
 		'maxhopplaces=i',
 		'minhopconfirm=i',
@@ -658,7 +665,8 @@ sub Call_breakpoints {
 					$try{$side} = Walk_side($bySide{$captainID}{$side}, $hits, $chunks, $tContig,
 						$chunkSize, $maxJump, $contigLength, $opts->{'nSteps'}, $ambiguous,
 						$cand, $tGenome, $SEP, $opts->{'maxgapchunks'}, $opts->{'maxhopplaces'}, $opts->{'minhopconfirm'},
-						$opts->{'resume'}, $opts->{'resumeanchor'}, $opts->{'maxresumes'});
+						$opts->{'resume'}, $opts->{'resumeanchor'}, $opts->{'maxresumes'},
+						$opts->{'maxresumegap'});
 				}
 				my $run = $try{'L'}->{'nColinear'} + $try{'R'}->{'nColinear'};
 				if (not defined $bestRun or $run > $bestRun) {
@@ -1043,13 +1051,14 @@ sub Elsewhere_block {
 }
 
 	# order, in one orientation, with target gaps no larger than --maxjump.
-	my ($sideChunks, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $nSteps, $ambiguous, $capHit, $tGenome, $SEP, $maxGapChunks, $maxHopPlaces, $minHopConfirm, $doResume, $resumeAnchor, $maxResumes) = @_;
+	my ($sideChunks, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $nSteps, $ambiguous, $capHit, $tGenome, $SEP, $maxGapChunks, $maxHopPlaces, $minHopConfirm, $doResume, $resumeAnchor, $maxResumes, $resumeGapLimit) = @_;
 	$maxHopPlaces = 3 if (not defined $maxHopPlaces);
 	$minHopConfirm = 1 if (not defined $minHopConfirm);
 	$maxGapChunks = 0 if (not defined $maxGapChunks);
 	$doResume = 0 if (not defined $doResume);      # §4a is OPT-IN; default OFF leaves every
 	$resumeAnchor = 2 if (not defined $resumeAnchor);   # published number untouched
 	$maxResumes = 3 if (not defined $maxResumes);
+	$resumeGapLimit = 100000 if (not defined $resumeGapLimit);
 	my %out = (nColinear => 0, colinearBeyond => 0, elsewhereBeyond => 0, absentBeyond => 0, hopContinues => 0, nHops => 0, contigs => [], hopRejectedAmbiguous => 0,
 	           nResumes => 0, resumeShiftBp => 0, maxResumeGapBp => 0,
 	           srcEdge => undef, tgtEdge => undef, stopReason => 'break');
@@ -1226,7 +1235,7 @@ sub Elsewhere_block {
 				if ($doResume && $nResumes < $maxResumes) {
 					$res = Find_resumption($ki, \@ks, $sideChunks, $hits, $curContig,
 					                       $prevLo, $prevHi, $prevStrand, $chunkSize,
-					                       $resumeAnchor, $maxJump, $ambiguous);
+					                       $resumeAnchor, $maxJump, $ambiguous, $resumeGapLimit);
 				}
 				if (defined $res) {
 					my ($newKi, $nLo, $nHi, $shift, $gapBp) = @{$res};
@@ -1443,11 +1452,21 @@ sub Find_resumption {
 	# is a walk wandering onto a paralogue or the next unit of a tandem array, and that failure
 	# produces a plausible-looking element rather than an error.
 	my ($ki, $ks, $sideChunks, $hits, $tContig, $prevLo, $prevHi, $prevStrand, $chunkSize,
-	    $resumeAnchor, $maxJump, $ambiguous) = @_;
+	    $resumeAnchor, $maxJump, $ambiguous, $maxResumeGap) = @_;
 	return undef if (not defined $prevStrand);
 	$resumeAnchor = 2 if (not defined $resumeAnchor or $resumeAnchor < 2);
+	# NO BOUND AT ALL WAS THE BUG. maxResumeGapBp was built as an OUTPUT column and never as a
+	# LIMIT, so this scan ran to the end of the tiling and could accept a resumption arbitrarily far
+	# away. Measured on the acceptance fixtures: it fired 8x on verdah1 -- which must NOT change --
+	# for a total shift of -1,658,401 bp, an average of -207 kb per resumption on a fixture whose
+	# known nested block is 22,868 bp. The confirmation rule alone cannot save an unbounded scan:
+	# given enough chunks, SOME diagonal will survive resumeAnchor steps by chance.
+	$maxResumeGap = 100000 if (not defined $maxResumeGap or $maxResumeGap <= 0);
 
 	for (my $j = $ki + 1; $j <= $#{$ks}; $j++) {
+		# SOURCE-side bound. @ks is ascending, so once the source has advanced past the limit every
+		# later j has too -- last, not next.
+		last if (($ks->[$j] - $ks->[$ki]) * $chunkSize > $maxResumeGap);
 		my $cid = $sideChunks->{$ks->[$j]};
 		next if (exists $ambiguous->{$cid});
 		my $cands = (exists $hits->{$cid}) ? $hits->{$cid}->{$tContig} : undef;
@@ -1459,6 +1478,10 @@ sub Find_resumption {
 			# MONOTONIC. The resumed run must lie forward of where the walk stopped; otherwise it is
 			# doubling back into sequence already crossed, which is what a repeat looks like.
 			next if ($cStrand eq '+' ? ($cLo <= $prevHi) : ($cHi >= $prevLo));
+			# TARGET-side bound, and this is the one that matters for a nested block: the block sits
+			# in the TARGET and its size IS this gap. Candidates are not ordered by target position,
+			# so this is a next, not a last.
+			next if ((($prevStrand eq '+') ? ($cLo - $prevHi) : ($prevLo - $cHi)) > $maxResumeGap);
 
 			# CONFIRM a run of --resume-anchor chunks continuing on ONE diagonal from here. A single
 			# matching chunk is not a resumption; it is a coincidence, and paralogues supply plenty.
@@ -1953,6 +1976,10 @@ sub Opts_check {
 	# a cap, because an element must not be assembled out of an unlimited number of small parallel
 	# fragments -- that is what a repeat-rich genome looks like from inside the walk
 	$opts->{'maxresumes'} = 3 if (not defined $opts->{'maxresumes'});
+	# THE BOUND THE SCAN NEVER HAD. 100 kb crosses the median nested block (98,360 bp measured on
+	# starbase) while refusing the runaway that made the acceptance test fail: unbounded, resumption
+	# fired 8x on a fixture that must not change, averaging -207 kb per jump.
+	$opts->{'maxresumegap'} = 100000 if (not defined $opts->{'maxresumegap'});
 	$opts->{'maxgapbp'} = 30000 if (not defined $opts->{'maxgapbp'});
 	if (not defined $opts->{'maxgapchunks'}) {
 		$opts->{'maxgapchunks'} = int($opts->{'maxgapbp'} / $opts->{'chunk'});
