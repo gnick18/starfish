@@ -61,13 +61,24 @@ Required, with defaults:
                            flank homology that reads as same-site)
 --maxjump           INT    max bp between where two consecutive chunks land in a
                            target before the run is no longer co-linear.
-                           (default: 6 x --chunk; measured floor, see Opts_check)
+                           (default: 30000 bp; measured floor, see Opts_check.
+                           fixed in BP, NOT 6 x --chunk, so --chunk changes
+                           resolution only)
 --minanchor         INT    min consecutive co-linear chunks on the captain side
                            required before a target is considered to carry a copy.
                            (default: 2)
 --minflank          INT    bp of co-linear sequence required BEYOND a breakpoint
                            to call a site SAME_SITE rather than DIFFERENT_SITE.
                            (default: 10000)
+--minelsewhere      INT    chunks of the source flank that must be found TOGETHER
+                           elsewhere in the target before a side counts as a
+                           different site. guards against a single conserved gene
+                           (a p450, a transporter) carrying the call on its own.
+                           (default: 3)
+--elsewherespan     INT    bp window those chunks must fall within. they need NOT
+                           be in order -- cargo rearranges inside an element -- but
+                           they must be one LOCUS, not scattered across the genome.
+                           (default: --length max)
 --blastopts         STR    options to pass to blastn.
                            (default: '-task dc-megablast -evalue 0.0001
                            -max_target_seqs 1000000', matching starfish insert:
@@ -123,17 +134,61 @@ Optional:
                            A hop is also rejected outright when more than one contig in
                            the target genome qualifies as a continuation: a real join
                            has ONE, and several is what a repeat looks like from here.
---maxgapchunks      INT    consecutive non-matching chunks the walk tolerates
-                           before calling the run over. two copies of one
-                           element differ internally -- that is cargo -- so
-                           breaking at the FIRST gap reports a cargo junction
-                           as the element edge.
-                           (default: 2)
+--maxgapbp          INT    bp of internal difference the walk may cross before
+                           calling the run over. two copies of one element differ
+                           internally -- that is cargo -- so breaking at the FIRST
+                           gap reports a cargo junction as the element edge.
+                           expressed in BP so that --chunk changes resolution
+                           only; converted to chunks internally.
+                           (default: 30000)
+--maxgapchunks      INT    the same tolerance in CHUNKS. overrides --maxgapbp
+                           when given explicitly. prefer --maxgapbp: a value in
+                           chunks silently changes meaning when --chunk changes.
+--resume                   past --maxgapbp, do not break: look for a run that
+                           RESUMES on a consistent diagonal. independent of gap
+                           SIZE, so nested cargo of any length is crossable --
+                           which no value of --maxgapbp can achieve, because a
+                           tolerance able to cross the median nested block
+                           (98 kb) leaps 84% of whole elements (median 20 kb).
+                           OFF by default: it changes which elements are callable.
+--resumeanchor      INT    consecutive chunks that must continue the resumed
+                           diagonal before it is believed. one matching chunk is
+                           a coincidence; paralogues supply plenty.
+                           (default: --minanchor)
+--maxresumes        INT    cap on resumptions per side, so an element cannot be
+                           assembled from unlimited small fragments -- which is
+                           what a repeat-rich genome looks like from the walk.
+                           (default: 3)
 --samegenome               also compare a captain against copies in its OWN
                            genome. valid presence\/presence evidence on an
                            identical host background, but tandem and nested
                            duplicates must be distinguished from relocation.
 -h, --help                 print more details and exit.
+
+THE CALL VOCABULARY, and the confidence tier reported alongside it in `tier`:
+
+  DIFFERENT_SITE       GOLD         synteny broke on BOTH sides with positive evidence
+                                    (the flank was found elsewhere in the target).
+  DIFFERENT_SITE_WEAK  PROVISIONAL  at least one side rests on measured ABSENCE of the
+                                    flank rather than on finding it elsewhere.
+  ONE_SIDED            REPORT_ONLY  one side resolved, the other did not. Reportable,
+                                    but the open coordinate is NOT a boundary claim --
+                                    see unresolvedSide\/unresolvedReason for which and why.
+  SAME_SITE, CO_LINEAR NEGATIVE     a measured negative: the element is at the same
+                                    locus. A result, not a failure.
+  UNSCORABLE           NOT_A_CALL   no measurement was possible -- contig edge, assembly
+                                    gap or join, or no usable flank sequence on either
+                                    side. Absence of evidence, never evidence of absence.
+
+  unresolvedReason is one of:
+    colinear_to_tiling_limit  synteny never broke before the search ceiling. Either the
+                              genomes share that flank (no movement on that side) or the
+                              element is longer than --length max. Re-run that captain
+                              with a larger --length to tell the two apart.
+    flank_window_truncated    the contig ended inside the --flankwin window, so a null
+                              flank result was untestable rather than negative.
+  unresolvedSpanBp is read THROUGH the reason: co-linear bp walked for the first,
+  bp of sequence that WERE available for the second.
 
 /;
 
@@ -171,6 +226,12 @@ main: {
 		'startradius=i',
 		'growth=i',
 		'maxgapchunks=i',
+		'minelsewhere=i',
+		'elsewherespan=i',
+		'maxgapbp=i',
+		'resume!',
+		'resumeanchor=i',
+		'maxresumes=i',
 		'hop!',
 		'maxhopplaces=i',
 		'minhopconfirm=i',
@@ -203,6 +264,8 @@ main: {
 --maxjump              $opts{'maxjump'}
 --minanchor            $opts{'minanchor'}
 --minflank             $opts{'minflank'}
+--minelsewhere         $opts{'minelsewhere'}
+--maxgapbp             $opts{'maxgapbp'} (= $opts{'maxgapchunks'} chunks of $opts{'chunk'} bp)
 blastn                 $opts{blastopts}\n\n";
 
 	#######################################
@@ -594,7 +657,8 @@ sub Call_breakpoints {
 				foreach my $side ('L', 'R') {
 					$try{$side} = Walk_side($bySide{$captainID}{$side}, $hits, $chunks, $tContig,
 						$chunkSize, $maxJump, $contigLength, $opts->{'nSteps'}, $ambiguous,
-						$cand, $tGenome, $SEP, $opts->{'maxgapchunks'}, $opts->{'maxhopplaces'}, $opts->{'minhopconfirm'});
+						$cand, $tGenome, $SEP, $opts->{'maxgapchunks'}, $opts->{'maxhopplaces'}, $opts->{'minhopconfirm'},
+						$opts->{'resume'}, $opts->{'resumeanchor'}, $opts->{'maxresumes'});
 				}
 				my $run = $try{'L'}->{'nColinear'} + $try{'R'}->{'nColinear'};
 				if (not defined $bestRun or $run > $bestRun) {
@@ -645,9 +709,13 @@ sub Call_breakpoints {
 			#                 genomes are simply syntenic here over a distance longer than any
 			#                 element we are willing to call. A real negative, not a failure.
 			#   a break       synteny stopped inside the window. This is the measurement.
-			my (%sideCall, %flankAln, %flankPid);
+			my (%sideCall, %flankAln, %flankPid, %flankMargin, %ewBlock);
+			# a window one element wide: the vacant site (or the relocated element) is a LOCUS, so
+			# that is the scale at which "these chunks are the same place" is the right question.
+			my $ewSpan = $opts->{'elsewherespan'} || $maxElementLength;
 			foreach my $side ('L', 'R') {
 				my $r = $res{$side};
+				$ewBlock{$side} = Elsewhere_block($r->{'elsewhereAt'}, $ewSpan);
 				if ($r->{'stopReason'} eq 'contig_edge') {
 					$sideCall{$side} = 'UNSCORABLE';
 					# distinguish "this contig happened to end" from "this assembly could never
@@ -665,8 +733,6 @@ sub Call_breakpoints {
 				} elsif ($r->{'stopReason'} eq 'tiling_limit') {
 					$sideCall{$side} = 'CO_LINEAR';
 					push @warn, "${side}:tiling_limit";
-				} elsif ($r->{'nColinear'} == 0) {
-					$sideCall{$side} = 'DIFFERENT_SITE'; # captain aligns, first outward chunk does not
 				} elsif ($r->{'colinearBeyond'} * $chunkSize >= $minFlank) {
 					# synteny continues past the shared block: the two genomes share the flank too,
 					# so this is the same locus, not a relocation
@@ -675,6 +741,12 @@ sub Call_breakpoints {
 					# The walk found no co-linear flank. Before calling that a jump, test the
 					# flanks DIRECTLY at low stringency -- a diverged flank at the same locus is
 					# homologous but not co-linear, and is not a relocation.
+					# CAPTAIN-ONLY ANCHOR. nColinear==0 (captain aligns, first outward chunk does not)
+					# used to short-circuit to DIFFERENT_SITE ABOVE this point, so the flank test was
+					# structurally unreachable for it and 28,173 of 100,134 DIFFERENT_SITE sides (28.1%)
+					# were movement claims with no flank evidence sought in either direction. That branch
+					# is gone: those cases now arrive HERE and are tested like every other side.
+					push @warn, "${side}:captain_only_anchor" if ($r->{'nColinear'} == 0);
 					my ($aln, $pid) = (0, 0);
 					if ($opts->{'flankcheck'}) {
 						my $sSeq = $assemblies->{$srcGenome}->{$srcContig};
@@ -687,13 +759,55 @@ sub Call_breakpoints {
 					}
 					$flankAln{$side} = $aln;
 					$flankPid{$side} = $pid;
+
+					# HOW MUCH SOURCE SEQUENCE THE TEST ACTUALLY HAD. Flank_homology cuts a
+					# --flankwin window beyond the edge; when the contig ends first the window is
+					# short, and "no homology found" is then a statement about the assembly rather
+					# than about the genomes. MEASURED on the 829-genus corpus: 15,874 of 20,907
+					# FLANK_ABSENT sides (75.9%) have their source edge within one --flankwin of its
+					# own contig end, and 2,095 of those have under 1 kb to work with. At row level
+					# that is 13,891 of 17,937 DIFFERENT_SITE_WEAK rows (77.4%).
+					my $edgeBp = ($side eq 'L') ? $srcLeft : $srcRight;
+					my $srcLen = $contigLength->{$srcContig};
+					my $margin = (defined $srcLen)
+					           ? (($side eq 'L') ? $edgeBp - 1 : $srcLen - $edgeBp)
+					           : $opts->{'flankwin'};      # unknown length: assume sufficient rather
+					$margin = 0 if ($margin < 0);          # than invent a truncation
+					my $truncated = ($margin < $opts->{'flankwin'});
+					$flankMargin{$side} = $margin;
+
 					if ($aln >= $opts->{'minflankaln'}) {
 						# homologous but not co-linear: the locus is shared and the flank has drifted
 						$sideCall{$side} = 'SAME_SITE';
 						push @warn, sprintf("%s:flank_diverged_not_different(%dbp_at_%.0f%%)", $side, $aln, $pid);
-					} elsif ($r->{'elsewhereBeyond'} > 0) {
+					} elsif ($ewBlock{$side} >= $opts->{'minelsewhere'}) {
 						# the flank IS in this genome, just not next to the element. Positive evidence.
+						# GATED ON A BLOCK, NOT A COUNT. The old test was elsewhereBeyond > 0: a
+						# SINGLE 5 kb chunk hitting anywhere in the target genome was enough to call
+						# a relocation, so one conserved gene inside the window could carry the call.
+						# Measured on the 829-genus corpus: 4,673 of 100,134 DIFFERENT_SITE sides
+						# (4.7%) rested on <=2 chunks, and 452 of 14,039 GOLD rows (3.2%) had both
+						# sides on exactly one. The majority are sound -- 52.0% of sides carry 11+
+						# chunks, i.e. >=55 kb found elsewhere -- but the thin tail was indefensible.
+						# This rests on the WALK (chunks landing elsewhere), not on the flank window,
+						# so a short window does not take it away -- but the SAME_SITE override above
+						# WAS handicapped, so say so instead of demoting silently. 3,051 of 14,039
+						# DIFFERENT_SITE rows (21.7%) carry at least one truncated side.
 						$sideCall{$side} = 'DIFFERENT_SITE';
+						push @warn, sprintf("%s:same_site_test_truncated(%dbp_of_%dbp)", $side, $margin, $opts->{'flankwin'})
+							if ($truncated);
+					} elsif (!$opts->{'flankcheck'}) {
+						# the test was DISABLED. "absent" would claim a negative result from a test that
+						# never ran -- not tested is not tested-and-null.
+						$sideCall{$side} = 'NO_FLANK_EVIDENCE';
+						push @warn, "${side}:flank_not_tested";
+					} elsif ($truncated) {
+						# PURE NEGATIVE on a window that could not be filled: no adjacent homology,
+						# no copy elsewhere, and not enough sequence to have found either. That is
+						# absence of a measurement, not a measured absence, and it must not be
+						# allowed to prop up a boundary call the way FLANK_ABSENT did.
+						$sideCall{$side} = 'FLANK_UNTESTABLE';
+						push @warn, sprintf("%s:flank_window_truncated(%dbp_of_%dbp)", $side, $margin, $opts->{'flankwin'});
 					} else {
 						$sideCall{$side} = 'FLANK_ABSENT';
 						push @warn, "${side}:flank_absent_from_target";
@@ -704,12 +818,34 @@ sub Call_breakpoints {
 			# The element boundary is only established when synteny breaks on BOTH sides. One-sided
 			# evidence bounds the element on one end and is reported as such rather than promoted.
 			my $siteCall;
+			my ($unresolvedSide, $unresolvedReason, $unresolvedSpan) = ('.', '.', 0);
 			if ($sideCall{'L'} eq 'UNSCORABLE' || $sideCall{'R'} eq 'UNSCORABLE') {
 				$siteCall = 'UNSCORABLE';
+			} elsif ($sideCall{'L'} eq 'FLANK_UNTESTABLE' || $sideCall{'R'} eq 'FLANK_UNTESTABLE') {
+				# Resolved BEFORE the weak set, deliberately. FLANK_UNTESTABLE used to be
+				# FLANK_ABSENT, which is a member of the weak set, so a side with no usable sequence
+				# counted as half the evidence for a boundary. That is how 77.4% of
+				# DIFFERENT_SITE_WEAK came to rest on a flank window the contig could not fill.
+				my $u = ($sideCall{'L'} eq 'FLANK_UNTESTABLE') ? 'L' : 'R';
+				my $o = ($u eq 'L') ? 'R' : 'L';
+				if ($sideCall{$o} eq 'SAME_SITE') {
+					$siteCall = 'SAME_SITE';       # a positive on the other side still decides
+				} elsif ($sideCall{$o} eq 'DIFFERENT_SITE' || $sideCall{$o} eq 'FLANK_ABSENT') {
+					# one side genuinely resolved, one side had no sequence to resolve WITH -- the
+					# same shape as a co-linear-to-the-limit ONE_SIDED, so it reports as one.
+					$siteCall = 'ONE_SIDED';
+					$unresolvedSide   = $u;
+					$unresolvedReason = 'flank_window_truncated';
+					$unresolvedSpan   = $flankMargin{$u} || 0;   # bp that WERE available
+				} else {
+					# both untestable, or the other side never broke: nothing was resolved anywhere
+					$siteCall = 'UNSCORABLE';
+					push @warn, 'both_sides_unresolved';
+				}
 			} elsif ($sideCall{'L'} eq 'DIFFERENT_SITE' && $sideCall{'R'} eq 'DIFFERENT_SITE') {
 				$siteCall = 'DIFFERENT_SITE';
-			} elsif (($sideCall{'L'} eq 'DIFFERENT_SITE' || $sideCall{'L'} eq 'FLANK_ABSENT')
-			      && ($sideCall{'R'} eq 'DIFFERENT_SITE' || $sideCall{'R'} eq 'FLANK_ABSENT')) {
+			} elsif (($sideCall{'L'} eq 'DIFFERENT_SITE' || $sideCall{'L'} eq 'FLANK_ABSENT' || $sideCall{'L'} eq 'NO_FLANK_EVIDENCE')
+			      && ($sideCall{'R'} eq 'DIFFERENT_SITE' || $sideCall{'R'} eq 'FLANK_ABSENT' || $sideCall{'R'} eq 'NO_FLANK_EVIDENCE')) {
 				$siteCall = 'DIFFERENT_SITE_WEAK';   # at least one side rests on absence
 			} elsif ($sideCall{'L'} eq 'CO_LINEAR' && $sideCall{'R'} eq 'CO_LINEAR') {
 				$siteCall = 'CO_LINEAR';
@@ -717,7 +853,41 @@ sub Call_breakpoints {
 				$siteCall = 'SAME_SITE';
 			} else {
 				$siteCall = 'ONE_SIDED';
+				# ONE_SIDED is reportable, but never without saying WHICH side is open and why.
+				# MEASURED over the whole 829-genus corpus (157,253 rows): all 1,751 ONE_SIDED rows
+				# are exactly one break side + one CO_LINEAR side, 100% of them carry tiling_limit,
+				# and ZERO carry contig_edge. A contig break cannot produce ONE_SIDED -- it sets
+				# UNSCORABLE at the top of this chain (95.9% of the 94,464 UNSCORABLE rows) and
+				# short-circuits. So "the assembly ran out" is NOT an available explanation here,
+				# and offering it as one would send a user looking for the wrong problem.
+				# The only cause is: synteny never broke on that side before the tiling ceiling.
+				$unresolvedSide = ($sideCall{'L'} eq 'CO_LINEAR') ? 'L' : 'R';
+				$unresolvedSpan = $res{$unresolvedSide}->{'nColinear'} * $chunkSize;
+				$unresolvedReason = 'colinear_to_tiling_limit';
+				# TWO readings, and the walk cannot separate them -- so name both and name the knob
+				# that separates them, rather than picking one and being right 50% of the time:
+				#   (a) the genomes genuinely share this flank -> no boundary here, no movement on
+				#       this side between the two strains compared;
+				#   (b) the element is LONGER than --length max, so the boundary is real but sits
+				#       outside the search ceiling.
+				# Re-running this captain with a larger --length distinguishes them: under (a) the
+				# side stays co-linear however far you look; under (b) a break appears.
+				push @warn, sprintf("%s:unresolved_colinear_to_limit(%dbp_colinear;flank_shared_or_element_exceeds_--length)",
+					$unresolvedSide, $unresolvedSpan);
 			}
+
+			# The confidence tier, stated once here so downstream consumers stop re-deriving it
+			# (and stop pooling classes that mean different things -- ONE_SIDED coordinates are
+			# not a boundary claim on the open side and must never be scored as one).
+			# NEGATIVE is deliberately NOT folded into NOT_A_CALL: SAME_SITE and CO_LINEAR are
+			# measured results ("a real negative, not a failure", per the stopReason block above),
+			# whereas UNSCORABLE is the absence of a measurement. Merging them would let a
+			# fragmented assembly masquerade as evidence of no movement.
+			my $tier = ($siteCall eq 'DIFFERENT_SITE')      ? 'GOLD'
+			         : ($siteCall eq 'DIFFERENT_SITE_WEAK') ? 'PROVISIONAL'
+			         : ($siteCall eq 'ONE_SIDED')           ? 'REPORT_ONLY'
+			         : ($siteCall eq 'UNSCORABLE')          ? 'NOT_A_CALL'
+			         :                                        'NEGATIVE';
 
 			# A shared block that is only the captain plus a chunk or two is the captain gene
 			# turning up in a different genomic context -- a real observation about the gene, and
@@ -754,7 +924,28 @@ sub Call_breakpoints {
 			# where the flank starts -- the element is the part that aligns between the two copies.
 			my ($refL, $refLt, $refLlen) = (undef, undef, 0);
 			my ($refR, $refRt, $refRlen) = (undef, undef, 0);
-			if ($opts->{'refine'} && $elementCall eq 'DIFFERENT_SITE') {
+			# REFINE EVERY BOUNDARY CALL, NOT JUST THE STRONGEST ONE. This tested
+			# `eq 'DIFFERENT_SITE'` until 2026-08-13, an exact match that silently excluded
+			# DIFFERENT_SITE_WEAK and ONE_SIDED -- both of which build_boundary_elements.py counts
+			# as BOUNDARY_CALLS, i.e. as evidence. Measured on the production corpus, that gate left
+			# 16,732 of 21,688 boundary-evidenced rows (77%) with only the coarse chunk-walk answer:
+			# DIFFERENT_SITE_WEAK 14,991 rows and ONE_SIDED 1,741 rows had refinedL = refinedR = 0
+			# for every single row. Coarse resolution is quantised by --chunk (5 kb), so those rows
+			# carry a boundary no better than the tile they were found in.
+			#
+			# The three names here are exactly BOUNDARY_CALLS. PARTIAL_COPY, CAPTAIN_ONLY and
+			# OVERLONG stay OUT and must: the first means the target does not carry enough of the
+			# element to be a copy, and the other two are size failures -- refining a boundary whose
+			# element identity is already rejected would sharpen a coordinate nobody should use.
+			#
+			# Widening is safe because the per-edge guards below (`$measL && defined $tgtLo`) already
+			# refuse an edge that was never measured or has no target coordinate -- which is what
+			# ONE_SIDED is, on its unmeasured side. It gets refinement on the side it does have.
+			# Refinement only sharpens a boundary; it never changes the call, and refinedL/refinedR
+			# record per row whether it actually fired, so any consumer can still condition on it.
+			if ($opts->{'refine'} && ($elementCall eq 'DIFFERENT_SITE'
+			                          || $elementCall eq 'DIFFERENT_SITE_WEAK'
+			                          || $elementCall eq 'ONE_SIDED')) {
 				my $srcSeq = $assemblies->{$srcGenome}->{$srcContig};
 				# target sequence is not held in memory; pull just this contig off disk
 				my $tgtSeq = $assemblies->{$tGenome}->{$tContig};
@@ -789,10 +980,21 @@ sub Call_breakpoints {
 				beyondR     => $res{'R'}->{'colinearBeyond'},
 				elsewhereL  => $res{'L'}->{'elsewhereBeyond'},
 				elsewhereR  => $res{'R'}->{'elsewhereBeyond'},
+				# raw count vs largest CO-LOCATED run. Divergence between the two is the
+				# signature of a promiscuous gene family scattering hits genome-wide.
+				ewBlockL    => $ewBlock{'L'},
+				ewBlockR    => $ewBlock{'R'},
 				flankAlnL   => ($flankAln{'L'} || 0),
 				flankAlnR   => ($flankAln{'R'} || 0),
 				nHopsL      => $res{'L'}->{'nHops'},
 				nHopsR      => $res{'R'}->{'nHops'},
+				# §4a, summed across both sides. resumeShiftBp is SIGNED and is the length
+				# difference between the two copies across the crossed block -- the size of cargo
+				# one carries and the other does not. All zero when --resume is off (the default).
+				nResumes       => ($res{'L'}->{'nResumes'}      || 0) + ($res{'R'}->{'nResumes'}      || 0),
+				resumeShiftBp  => ($res{'L'}->{'resumeShiftBp'} || 0) + ($res{'R'}->{'resumeShiftBp'} || 0),
+				maxResumeGapBp => (($res{'L'}->{'maxResumeGapBp'} || 0) > ($res{'R'}->{'maxResumeGapBp'} || 0))
+				                  ? ($res{'L'}->{'maxResumeGapBp'} || 0) : ($res{'R'}->{'maxResumeGapBp'} || 0),
 				refinedL    => (defined $refL) ? 1 : 0,
 				refinedR    => (defined $refR) ? 1 : 0,
 				capAnchors  => $nCapCands,
@@ -800,6 +1002,10 @@ sub Call_breakpoints {
 				sideCallL   => $sideCall{'L'},
 				sideCallR   => $sideCall{'R'},
 				siteCall    => $siteCall,
+				tier        => $tier,
+				unresolvedSide   => $unresolvedSide,
+				unresolvedReason => $unresolvedReason,
+				unresolvedSpanBp => $unresolvedSpan,
 				elementCall => $elementCall,
 				measuredL   => $measL,
 				measuredR   => $measR,
@@ -813,12 +1019,39 @@ sub Call_breakpoints {
 sub Walk_side {
 	# Walk chunks outward from the captain on one side and find where co-linearity with one
 	# target contig stops. Co-linear means: consecutive chunks land on that contig, in consistent
+sub Elsewhere_block {
+	# The largest number of elsewhere-chunks that fall inside ONE window of $span bp on a single
+	# target contig. ORDER-FREE by design: a Starship rearranges its cargo internally, so the
+	# chunks may arrive shuffled or inverted and still be the same relocated locus. What is NOT
+	# acceptable is scatter -- chunks landing at unrelated loci across the genome, which is what a
+	# conserved gene family produces and what a plain count cannot distinguish from a real block.
+	my ($hits, $span) = @_;
+	return 0 if (not defined $hits or scalar @{$hits} == 0);
+	my %byContig;
+	push @{$byContig{$_->[0]}}, $_->[1] foreach (@{$hits});
+	my $best = 0;
+	foreach my $c (keys %byContig) {
+		my @p = sort {$a <=> $b} @{$byContig{$c}};
+		my $lo = 0;
+		for (my $hi = 0; $hi <= $#p; $hi++) {
+			$lo++ while ($lo < $hi && $p[$hi] - $p[$lo] > $span);
+			my $n = $hi - $lo + 1;
+			$best = $n if ($n > $best);
+		}
+	}
+	return $best;
+}
+
 	# order, in one orientation, with target gaps no larger than --maxjump.
-	my ($sideChunks, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $nSteps, $ambiguous, $capHit, $tGenome, $SEP, $maxGapChunks, $maxHopPlaces, $minHopConfirm) = @_;
+	my ($sideChunks, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $nSteps, $ambiguous, $capHit, $tGenome, $SEP, $maxGapChunks, $maxHopPlaces, $minHopConfirm, $doResume, $resumeAnchor, $maxResumes) = @_;
 	$maxHopPlaces = 3 if (not defined $maxHopPlaces);
 	$minHopConfirm = 1 if (not defined $minHopConfirm);
 	$maxGapChunks = 0 if (not defined $maxGapChunks);
+	$doResume = 0 if (not defined $doResume);      # §4a is OPT-IN; default OFF leaves every
+	$resumeAnchor = 2 if (not defined $resumeAnchor);   # published number untouched
+	$maxResumes = 3 if (not defined $maxResumes);
 	my %out = (nColinear => 0, colinearBeyond => 0, elsewhereBeyond => 0, absentBeyond => 0, hopContinues => 0, nHops => 0, contigs => [], hopRejectedAmbiguous => 0,
+	           nResumes => 0, resumeShiftBp => 0, maxResumeGapBp => 0,
 	           srcEdge => undef, tgtEdge => undef, stopReason => 'break');
 	return(\%out) if (not defined $sideChunks);
 
@@ -832,8 +1065,14 @@ sub Walk_side {
 	my $hitGap = 0;
 	my $gapRun = 0;
 	my $lastK = -1;
+	# §4a resumption state. $ki indexes @ks so the walk can JUMP FORWARD past a divergent block;
+	# a foreach cannot skip ahead.
+	my $nResumes = 0;
+	my $resumeShift = 0;
+	my $maxResumeGap = 0;
 
-	foreach my $k (@ks) {
+	for (my $ki = 0; $ki <= $#ks; $ki++) {
+		my $k = $ks[$ki];
 		my $chunkID = $sideChunks->{$k};
 		if (exists $ambiguous->{$chunkID}) {
 			$hitGap = 1; # assembly gap in the source: we cannot tell a break from missing sequence
@@ -852,7 +1091,26 @@ sub Walk_side {
 		#   3. the landing must sit within one chunk of the NEW contig's own edge, so the two
 		#      contigs abut at the join rather than the walk jumping into the middle of one.
 		# The hop is recorded per walk, so any boundary resting on one is auditable.
-		if (not defined $cands && defined $prevStrand && $curRoom < $chunkSize) {
+		# GUARD 0 -- WAS HOMOLOGY STILL GOING WHEN THE CONTIG ENDED?
+		#
+		# An element that genuinely ends NEAR a contig end stops the walk for two reasons at once:
+		# homology ran out AND the contig ran out. Licensing a hop on the contig alone steps past a
+		# real boundary, lands on the next contig, and loses the call.
+		#
+		# Measured: hopping converted 17 calls to UNSCORABLE on middling-contiguity assemblies, and
+		# the ones scoreable against StarBase had errors of 121, 319 and 607 bp -- accurate
+		# boundaries, deleted. So the hop was not removing artifacts, it was over-firing.
+		#
+		# The discriminator is whether the LAST matched chunk ran clean to the contig edge. A chunk
+		# whose alignment is full-length and reaches the end means the element was still going when
+		# the sequence stopped; a partial or fading match means the element ended first, and there is
+		# nothing on the other side to continue.
+		my $stillGoing = 0;
+		if (defined $prevStrand && $curRoom < $chunkSize) {
+			my $lastLen = ($prevHi - $prevLo + 1);
+			$stillGoing = ($lastLen >= 0.8 * $chunkSize) ? 1 : 0;
+		}
+		if (not defined $cands && defined $prevStrand && $curRoom < $chunkSize && $stillGoing) {
 			my $anyHit = (exists $hits->{$chunkID}) ? $hits->{$chunkID} : undef;
 			if (defined $anyHit) {
 				foreach my $c (sort keys %{$anyHit}) {
@@ -950,7 +1208,42 @@ sub Walk_side {
 			# The walk stopped at 14 on a ONE-CHUNK gap while chunk 15 -- the true edge -- is
 			# shared. Sharing that RESUMES is interior; sharing that stops for good is the edge.
 			$gapRun++;
-			if ($gapRun > $maxGapChunks) { $broke = 1; last; }
+			if ($gapRun > $maxGapChunks) {
+				# §4a RESUMPTION TEST -- opt-in via --resume, default OFF so existing behaviour and
+				# every published number are untouched.
+				#
+				# The gap WALL cannot solve nested cargo, and that is proven rather than assumed:
+				# crossing the median nested block (98,360 bp) needs a tolerance that leaps 84.0% of
+				# all elements whole, because nested blocks run 5x the median element (98,360 vs
+				# 19,666 bp). One number cannot both cross cargo and stop at an edge.
+				#
+				# So do not ask "is the gap small enough". Ask "does a run RESUME on a consistent
+				# diagonal", which is independent of gap size. A 268 kb nested Starship and a 20 kb
+				# cargo swap become the same case, differing only in the offset shift -- and that
+				# shift is the length difference between the two copies, a quantity relocate could
+				# not previously measure at all.
+				my $res;
+				if ($doResume && $nResumes < $maxResumes) {
+					$res = Find_resumption($ki, \@ks, $sideChunks, $hits, $curContig,
+					                       $prevLo, $prevHi, $prevStrand, $chunkSize,
+					                       $resumeAnchor, $maxJump, $ambiguous);
+				}
+				if (defined $res) {
+					my ($newKi, $nLo, $nHi, $shift, $gapBp) = @{$res};
+					$nResumes++;
+					$resumeShift += $shift;
+					$maxResumeGap = $gapBp if ($gapBp > $maxResumeGap);
+					($prevLo, $prevHi) = ($nLo, $nHi);
+					$curRoom = defined $contigLength->{$curContig}
+					         ? (($prevStrand eq '+') ? $contigLength->{$curContig} - $nHi : $nLo) : 1e9;
+					$gapRun = 0;
+					$n++;
+					$lastK = $ks[$newKi];
+					$ki = $newKi;      # jump the walk past the divergent block
+					next;
+				}
+				$broke = 1; last;
+			}
 			next;
 		}
 		# choose the HSP that CONTINUES the walk, not the highest-scoring one. Same strand as the
@@ -995,6 +1288,9 @@ sub Walk_side {
 	}
 
 	$out{'nColinear'} = $n;
+	$out{'nResumes'}       = $nResumes;
+	$out{'resumeShiftBp'}  = $resumeShift;   # signed: length difference between the two copies
+	$out{'maxResumeGapBp'} = $maxResumeGap;
 
 	# ASSEMBLY JOINS ARE NOT ELEMENT BOUNDARIES.
 	#
@@ -1076,6 +1372,13 @@ sub Walk_side {
 	if ($broke && defined $prevStrand) {
 		my $beyond = 0;
 		my ($elsewhere, $absent) = (0, 0);
+		# WHERE each elsewhere-chunk landed, so the caller can ask whether they cluster in ONE
+		# region or scatter across the genome. A count alone cannot tell those apart, and they are
+		# not the same evidence: a conserved gene family (p450s, transporters) puts a hit in every
+		# genome many times over, and enough such chunks will out-vote any pure count threshold.
+		# Order is deliberately NOT required -- cargo rearranges within an element, so demanding a
+		# co-linear run here would reject exactly the relocations this tool exists to find.
+		my @elsewhereAt;
 		foreach my $k (@ks) {
 			next if ($k <= $lastK);
 			my $chunkID = $sideChunks->{$k};
@@ -1089,7 +1392,16 @@ sub Walk_side {
 			}
 			my $cands = (defined $anyHit) ? $anyHit->{$tContig} : undef;
 			if (not defined $cands) {
-				$inGenome ? $elsewhere++ : $absent++;
+				if ($inGenome) {
+					$elsewhere++;
+					foreach my $c (keys %{$anyHit}) {
+						my ($cg) = split/\Q$SEP\E/, $c;
+						next if ($cg ne $tGenome);
+						my $h = $anyHit->{$c}->[0];
+						push @elsewhereAt, [$c, int(($h->[0] + $h->[1]) / 2)];
+						last;
+					}
+				} else { $absent++ }
 				next;
 			}
 			my ($sLo, $sHi, $sStrand);
@@ -1104,14 +1416,86 @@ sub Walk_side {
 			my $expected = ($prevStrand eq '+') ? $prevHi + ($steps - 1) * $chunkSize
 			                                    : $prevLo - ($steps - 1) * $chunkSize;
 			my $observed = ($prevStrand eq '+') ? $sLo : $sHi;
-			if (abs($observed - $expected) <= $maxJump) { $beyond++ } else { $elsewhere++ }
+			if (abs($observed - $expected) <= $maxJump) { $beyond++ }
+			else { $elsewhere++; push @elsewhereAt, [$tContig, int(($sLo + $sHi) / 2)] }
 		}
 		$out{'colinearBeyond'}  = $beyond;
 		$out{'elsewhereBeyond'} = $elsewhere;
 		$out{'absentBeyond'}    = $absent;
+		$out{'elsewhereAt'}     = \@elsewhereAt;
 	}
 
 	return(\%out);
+}
+
+sub Find_resumption {
+	# §4a. After the walk has run past --maxgapbp, ask a DIFFERENT question from "is the gap small
+	# enough": does a run RESUME on a consistent diagonal? That question does not depend on gap size,
+	# which is the whole point -- a 268 kb nested Starship and a 20 kb cargo swap become the same
+	# case, differing only in the offset shift.
+	#
+	# Why the gap wall cannot be the answer, measured on starbase: nested blocks run a median
+	# 98,360 bp against a median element of 19,666 bp, so a tolerance able to cross the typical
+	# nested block leaps 84.0% of all elements whole. No single number does both jobs.
+	#
+	# Returns [resumeIndex, lo, hi, offsetShift, gapBp] or undef. Deliberately CONSERVATIVE: it
+	# refuses unless it can positively confirm a run, because the failure mode being guarded against
+	# is a walk wandering onto a paralogue or the next unit of a tandem array, and that failure
+	# produces a plausible-looking element rather than an error.
+	my ($ki, $ks, $sideChunks, $hits, $tContig, $prevLo, $prevHi, $prevStrand, $chunkSize,
+	    $resumeAnchor, $maxJump, $ambiguous) = @_;
+	return undef if (not defined $prevStrand);
+	$resumeAnchor = 2 if (not defined $resumeAnchor or $resumeAnchor < 2);
+
+	for (my $j = $ki + 1; $j <= $#{$ks}; $j++) {
+		my $cid = $sideChunks->{$ks->[$j]};
+		next if (exists $ambiguous->{$cid});
+		my $cands = (exists $hits->{$cid}) ? $hits->{$cid}->{$tContig} : undef;
+		next if (not defined $cands);
+
+		foreach my $c (@{$cands}) {
+			my ($cLo, $cHi, $cStrand) = @{$c};
+			next if ($cStrand ne $prevStrand);          # orientation must be preserved
+			# MONOTONIC. The resumed run must lie forward of where the walk stopped; otherwise it is
+			# doubling back into sequence already crossed, which is what a repeat looks like.
+			next if ($cStrand eq '+' ? ($cLo <= $prevHi) : ($cHi >= $prevLo));
+
+			# CONFIRM a run of --resume-anchor chunks continuing on ONE diagonal from here. A single
+			# matching chunk is not a resumption; it is a coincidence, and paralogues supply plenty.
+			my ($okLo, $okHi) = ($cLo, $cHi);
+			my $ok = 1;
+			for (my $m = 1; $m < $resumeAnchor; $m++) {
+				my $jj = $j + $m;
+				# not enough chunks remain to CONFIRM -> refuse. Accepting on partial evidence here
+				# is how an element that merely ran out of tiling would acquire a fake continuation.
+				if ($jj > $#{$ks}) { $ok = 0; last; }
+				my $cid2 = $sideChunks->{$ks->[$jj]};
+				if (exists $ambiguous->{$cid2}) { $ok = 0; last; }
+				my $c2 = (exists $hits->{$cid2}) ? $hits->{$cid2}->{$tContig} : undef;
+				if (not defined $c2) { $ok = 0; last; }
+				my $step_ok = 0;
+				foreach my $d (@{$c2}) {
+					my ($dLo, $dHi, $dStrand) = @{$d};
+					next if ($dStrand ne $prevStrand);
+					my $step = ($dStrand eq '+') ? $dLo - $okHi : $okLo - $dHi;
+					if (abs($step - $chunkSize) <= $maxJump) {
+						($okLo, $okHi) = ($dLo, $dHi); $step_ok = 1; last;
+					}
+				}
+				if (not $step_ok) { $ok = 0; last; }
+			}
+			next if (not $ok);
+
+			# THE OFFSET SHIFT IS THE MEASUREMENT. How far the SOURCE advanced across the block
+			# versus how far the TARGET advanced: the length difference between the two copies, i.e.
+			# the size of the cargo one carries and the other does not. relocate could not measure
+			# this at all before.
+			my $srcAdv = ($ks->[$j] - $ks->[$ki]) * $chunkSize;
+			my $tgtAdv = ($prevStrand eq '+') ? ($cLo - $prevHi) : ($prevLo - $cHi);
+			return [$j, $cLo, $cHi, $tgtAdv - $srcAdv, abs($srcAdv)];
+		}
+	}
+	return undef;
 }
 
 sub Load_contig {
@@ -1467,10 +1851,10 @@ sub Print_absent {
 sub Print_stats {
 	my ($calls, $outfile, $minElementLength, $maxElementLength) = @_;
 	my ($OUT) = Open_FH($outfile);
-	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\tflankAlnL\tflankAlnR\tnHopsL\tnHopsR\trefinedL\trefinedR\tcapAnchors\tintCov\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\n";
+	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\tewBlockL\tewBlockR\tflankAlnL\tflankAlnR\tnHopsL\tnHopsR\trefinedL\trefinedR\tcapAnchors\tintCov\tsideCallL\tsideCallR\tsiteCall\ttier\tunresolvedSide\tunresolvedReason\tunresolvedSpanBp\telementCall\tmeasuredL\tmeasuredR\twarnings\tnResumes\tresumeShiftBp\tmaxResumeGapBp\n";
 	my %tally;
 	foreach my $c (@{$calls}) {
-		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'flankAlnL'}, $c->{'flankAlnR'}, $c->{'nHopsL'}, $c->{'nHopsR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'intCov'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}), "\n";
+		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'ewBlockL'}, $c->{'ewBlockR'}, $c->{'flankAlnL'}, $c->{'flankAlnR'}, $c->{'nHopsL'}, $c->{'nHopsR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'intCov'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'tier'}, $c->{'unresolvedSide'}, $c->{'unresolvedReason'}, $c->{'unresolvedSpanBp'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}, $c->{'nResumes'}, $c->{'resumeShiftBp'}, $c->{'maxResumeGapBp'}), "\n";
 		$tally{$c->{'elementCall'}}++;
 	}
 	close($OUT);
@@ -1529,23 +1913,70 @@ sub Opts_check {
 	$opts->{'length'} = '15000-800000' if (not defined $opts->{'length'});
 	$opts->{'pid'} = 90 if (not defined $opts->{'pid'});
 	$opts->{'hsp'} = 1000 if (not defined $opts->{'hsp'});
-	# 6 x chunk, not 3. Real elements carry internal structural variation larger than 15 kb, and a
-	# tighter window rejects chunks that plainly hit the target: measured on the oryzae fixture, a
-	# walk accepted 8 of 14 chunks that all had >=1 kb HSPs on the target contig. Raising the window
-	# took distal-edge error from 19,074 bp to 7,224 bp, and it SATURATES there -- 60 kb and 120 kb
-	# give the same answer as 30 kb, so this is a floor in the data rather than a fitted value.
-	$opts->{'maxjump'} = 6 * $opts->{'chunk'} if (not defined $opts->{'maxjump'});
+	# 30 kb, and it is a BP quantity, not "6 x chunk". Real elements carry internal structural
+	# variation larger than 15 kb, and a tighter window rejects chunks that plainly hit the target:
+	# measured on the oryzae fixture, a walk accepted 8 of 14 chunks that all had >=1 kb HSPs on the
+	# target contig. Raising the window took distal-edge error from 19,074 bp to 7,224 bp, and it
+	# SATURATES there -- 60 kb and 120 kb give the same answer as 30 kb, so this is a floor in the
+	# data rather than a fitted value.
+	#
+	# *** IT WAS `6 * chunk` UNTIL 2026-08-14, WHICH MADE --chunk UNTESTABLE. *** A floor measured in
+	# base pairs must not be re-scaled by a resolution knob: at --chunk 10000 the same flag silently
+	# doubled this to 60 kb. --chunk moved FIVE behaviours at once (query count, maxjump, cargo
+	# tolerance, needBeyond, start radius), so a chunk-size experiment changed several variables
+	# together and neither throughput nor accuracy was attributable. Same discipline as
+	# carve_sketch_k.sh, which made k a parameter precisely so the two sketch sets differed in
+	# exactly one variable.
+	$opts->{'maxjump'} = 30000 if (not defined $opts->{'maxjump'});
 	$opts->{'minanchor'} = 2 if (not defined $opts->{'minanchor'});
 	$opts->{'minflank'} = 10000 if (not defined $opts->{'minflank'});
 	$opts->{'refine'} = 1 if (not defined $opts->{'refine'});
 	$opts->{'refinewin'} = 15000 if (not defined $opts->{'refinewin'});
 	$opts->{'startradius'} = 50000 if (not defined $opts->{'startradius'});
 	$opts->{'growth'} = 4 if (not defined $opts->{'growth'});
-	# 6 chunks = 30 kb of internal difference crossed. Set from the synthetic cargo case, where 2
-	# left a real relocation called SAME_SITE and 6 recovered the boundary to 1 bp. NOTE this is
-	# the one default taken from synthetic rather than real data: a cargo block larger than 30 kb
-	# will still stop the walk, and the real element-size median is 33,764 bp.
-	$opts->{'maxgapchunks'} = 6 if (not defined $opts->{'maxgapchunks'});
+	# 30 kb of internal difference crossed, DERIVED from bp so --chunk does not move it. Set from the
+	# synthetic cargo case, where 2 chunks left a real relocation called SAME_SITE and 6 recovered
+	# the boundary to 1 bp. NOTE this is the one default taken from synthetic rather than real data:
+	# a cargo block larger than 30 kb still stops the walk, and the real element-size median is
+	# 33,764 bp. starbase supplies the real-data test on both sides of it -- verdah3_s10230 contains
+	# a 22,868 bp element (under, the walk should cross) while aspluc12_s01820 contains 268,560 bp
+	# and s01818 contains 53,468 bp (9x and 1.8x over, the walk should stop and mis-call the edge).
+	#
+	# --maxgapchunks remains accepted and WINS when given explicitly, so existing invocations keep
+	# their exact behaviour; it is otherwise derived. Counting a bp tolerance in chunks is what made
+	# `--chunk 10000` silently double the cargo tolerance.
+	# §4a resumption test. OPT-IN, default OFF: it changes which elements are callable, so turning it
+	# on by default would silently move every number already published against this module.
+	$opts->{'resume'} = 0 if (not defined $opts->{'resume'});
+	$opts->{'resumeanchor'} = $opts->{'minanchor'} if (not defined $opts->{'resumeanchor'});
+	$opts->{'resumeanchor'} = 2 if ($opts->{'resumeanchor'} < 2);
+	# a cap, because an element must not be assembled out of an unlimited number of small parallel
+	# fragments -- that is what a repeat-rich genome looks like from inside the walk
+	$opts->{'maxresumes'} = 3 if (not defined $opts->{'maxresumes'});
+	$opts->{'maxgapbp'} = 30000 if (not defined $opts->{'maxgapbp'});
+	if (not defined $opts->{'maxgapchunks'}) {
+		$opts->{'maxgapchunks'} = int($opts->{'maxgapbp'} / $opts->{'chunk'});
+		# a tolerance that rounds to 0 would break at the FIRST differing chunk, reporting every
+		# cargo junction as an element edge
+		$opts->{'maxgapchunks'} = 1 if ($opts->{'maxgapchunks'} < 1);
+		# THE TOLERANCE IS QUANTISED TO CHUNK GRANULARITY and cannot be finer than one chunk, so a
+		# large --chunk under-delivers what was asked: 30000 bp at --chunk 20000 realises 20000.
+		# That residual coupling is inherent to counting whole chunks -- but it must be VISIBLE,
+		# because silently receiving 2/3 of the requested tolerance is precisely the hidden parameter
+		# drift this change exists to remove.
+		my $realised = $opts->{'maxgapchunks'} * $opts->{'chunk'};
+		if (abs($realised - $opts->{'maxgapbp'}) > 0.2 * $opts->{'maxgapbp'}) {
+			print STDERR sprintf(
+				"[warn] --maxgapbp %d realises %d bp at --chunk %d (%d chunk(s)); the tolerance is "
+				. "quantised to chunk size. Lower --chunk for a closer fit, or set --maxgapchunks "
+				. "explicitly to state the value you want.\n",
+				$opts->{'maxgapbp'}, $realised, $opts->{'chunk'}, $opts->{'maxgapchunks'});
+		}
+		# report what was ACTUALLY used, never what was requested
+		$opts->{'maxgapbp'} = $realised;
+	} else {
+		$opts->{'maxgapbp'} = $opts->{'maxgapchunks'} * $opts->{'chunk'};
+	}
 	$opts->{'hop'} = 1 if (not defined $opts->{'hop'});
 	$opts->{'maxhopplaces'} = 3 if (not defined $opts->{'maxhopplaces'});
 	$opts->{'minhopconfirm'} = 1 if (not defined $opts->{'minhopconfirm'});
@@ -1558,6 +1989,10 @@ sub Opts_check {
 	$opts->{'deltafilteropts'} = '-m -l 1000' if (not defined $opts->{'deltafilteropts'});
 	$opts->{'flankwin'} = 20000 if (not defined $opts->{'flankwin'});
 	$opts->{'minflankaln'} = 1000 if (not defined $opts->{'minflankaln'});
+	# 3 chunks = 15 kb at the default --chunk. Below that the evidence is single-gene scale and a
+	# conserved family can supply it in any genome; see the DIFFERENT_SITE gate in Call_breakpoints.
+	$opts->{'minelsewhere'} = 3 if (not defined $opts->{'minelsewhere'});
+	$opts->{'elsewherespan'} = 0 if (not defined $opts->{'elsewherespan'});   # 0 = use --length max
 	# MATCHES `insert`: dc-megablast, always sensitive, filter afterward with --pid.
 	#
 	# An earlier version defaulted to megablast, which measured 7.5x faster on an identical query

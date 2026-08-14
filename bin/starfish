@@ -25,6 +25,8 @@ Gene finder module:
 
 Element finder module:
    insert             predict element boundaries and insertion sites. 
+   relocate           predict element boundaries from relocated copies, where no
+                      empty site exists (presence\/presence).
    flank              annotate flanking repeats at element boundaries.
    summarize          pick element boundaries, identify overlaps, and name sites.
 
@@ -99,6 +101,10 @@ main: {
 		usage("\n[$datestring] error: the \'insert\' script should be located in $starfishDIR/main/, but it\'s not..\n") if (! -f "$starfishDIR/main/insert");
 		print "[$datestring] executing command: starfish insert $ARGS\n";
 		system("perl -I $starfishLIB $starfishDIR/main/insert $ARGS");
+	} elsif ($COMMAND eq 'relocate') {
+		usage("\n[$datestring] error: the \'relocate\' script should be located in $starfishDIR/main/, but it\'s not..\n") if (! -f "$starfishDIR/main/relocate");
+		print "[$datestring] executing command: starfish relocate $ARGS\n";
+		system("perl -I $starfishLIB $starfishDIR/main/relocate $ARGS");
 	} elsif ($COMMAND eq 'summarize') {
 		usage("\n[$datestring] error: the \'summarize\' script should be located in $starfishDIR/main/, but it\'s not..\n") if (! -f "$starfishDIR/main/summarize");
 		print "[$datestring] executing command: starfish summarize $ARGS\n";
@@ -166,6 +172,6 @@ sub Opts_check {
 	my ($COMMAND) = @_;
 	usage() if (not defined $COMMAND);
 	usage() if ($COMMAND =~ m/^help$|^-h$|^--help$/);
-	usage("\nError: please specify a valid command\n") if ($COMMAND !~ m/^version$|^sim$|^group$|^dereplicate$|^flank$|^extend$|^summarize$|^insert$|^cargo$|^pair-viz$|^locus-viz$|^coverage$|^genome-viz$|^format$|^format-ncbi$|^annotate$|^consolidate$|^sketch$|^augment$|^dereplicate-hood$/);
+	usage("\nError: please specify a valid command\n") if ($COMMAND !~ m/^version$|^sim$|^group$|^dereplicate$|^flank$|^extend$|^summarize$|^insert$|^relocate$|^cargo$|^pair-viz$|^locus-viz$|^coverage$|^genome-viz$|^format$|^format-ncbi$|^annotate$|^consolidate$|^sketch$|^augment$|^dereplicate-hood$/);
 }
 
