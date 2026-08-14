@@ -6,6 +6,10 @@ use File::Basename;
 use Getopt::Long qw(:config auto_abbrev no_ignore_case);
 use Sort::Naturally;
 use FileHandle;
+# core since perl 5.14, so this adds no dependency. Used ONLY by Print_captains, and only through
+# ->canonical(1): without it JSON::PP emits hash keys in perl's per-process randomised hash order,
+# so two runs over identical input produce byte-different files and no diff of two runs is readable.
+use JSON::PP;
 $|=1;
 # Fishtank lib
 use Fishtank::Utils qw(Commandline_check Add_genome_to_sequence Fasta_hash_many_files Glofish_bed_hash Sort_bed_hash_by_coordinate Open_FH dim_0_hash);
@@ -473,13 +477,21 @@ blastn                 $opts{blastopts}\n\n";
 	my $listFile = "$opts{'outdir'}/$opts{'prefix'}.relocate.viz.list";
 	Print_viz($calls, $capCoords, $vizFile, $listFile, $opts{'separator'});
 
-	my $absentFile = "$opts{'outdir'}/$opts{'prefix'}.relocate.absent";
-	Print_absent($calls, $capCoords, \%contigLength, \%opts, $absentFile);
+	# ONE per-captain aggregation, built before any reporter runs and shared by all of them. The
+	# .bed, the .absent and the .captains.* files used to group @calls independently; grouping it
+	# once here is what makes it impossible for them to disagree about a single captain.
+	my ($roll) = Rollup_captains($calls, $capCoords);
 
-	my $statsFile = "$opts{'outdir'}/$opts{'prefix'}.relocate.stats";
-	my $bedFile   = "$opts{'outdir'}/$opts{'prefix'}.relocate.bed";
+	my $absentFile = "$opts{'outdir'}/$opts{'prefix'}.relocate.absent";
+	Print_absent($roll, $absentFile);
+
+	my $statsFile    = "$opts{'outdir'}/$opts{'prefix'}.relocate.stats";
+	my $bedFile      = "$opts{'outdir'}/$opts{'prefix'}.relocate.bed";
+	my $capTsvFile   = "$opts{'outdir'}/$opts{'prefix'}.relocate.captains.tsv";
+	my $capJsonFile  = "$opts{'outdir'}/$opts{'prefix'}.relocate.captains.json";
 	Print_stats($calls, $statsFile, $minElementLength, $maxElementLength);
-	Print_bed($calls, $bedFile, $opts{'separator'});
+	Print_captains($roll, $capTsvFile, $capJsonFile);
+	Print_bed($roll, $bedFile, $opts{'separator'});
 
 	$datestring = localtime();
 	print "[$datestring] done\n";
@@ -1787,6 +1799,183 @@ sub Print_viz {
 		if ($n > 0);
 }
 
+sub Unpowered_reason {
+	# WHY ONE UNSCORABLE COMPARISON WAS UNSCORABLE, decided from its warnings string alone.
+	#
+	# Extracted from Print_absent so the .absent file, the per-captain roll-up and the .captains.*
+	# files cannot each hold a private copy of this ladder and drift apart on the same row.
+	#
+	# THE LADDER IS ORDERED, AND THE ORDER IS THE POINT: a row can carry several warnings at once
+	# (one per side, plus row-level ones), and the first match wins because the earlier causes are
+	# the ones that made the comparison impossible rather than merely difficult. Concretely, a row
+	# with L:flank_window_truncated and R:contig_edge is unscorable BECAUSE the target contig ran
+	# out; reporting the truncated window would send a user after --flankwin when the assembly is
+	# what stopped them.
+	#
+	# APPEND ONLY, for the same reason: reordering silently reclassifies rows that were already
+	# counted, and the tally printed by Print_absent is the only place anyone would notice.
+	my ($w) = @_;
+	$w = '' if (not defined $w);
+	return ($w =~ m/fragmented_assembly/)          ? 'target assembly too fragmented to hold element+flank'
+	     : ($w =~ m/truncated_by_assembly_join/)   ? 'element continues on another contig; no hop was licensed'
+	     : ($w =~ m/assembly_gap/)                 ? 'source sequence is a run of Ns here'
+	     : ($w =~ m/contig_edge/)                  ? 'ran off the target contig before reaching a flank'
+	     : ($w =~ m/no_colinear_chunk/)            ? 'captain aligned but no flanking chunk did'
+	     # THE TWO BRANCHES THAT WERE MISSING. Both warnings are pushed by Call_breakpoints and
+	     # neither matched anything above, so every row carrying them scored 'unclassified' -- a
+	     # bucket that names no cause and points at no fix.
+	     #
+	     # both_sides_unresolved is the row-level verdict of the FLANK_UNTESTABLE branch: one side
+	     # had no sequence left to run the flank test in, and the other side did not resolve either
+	     # (it was untestable too, or never broke before the tiling ceiling). Nothing was measured
+	     # anywhere on the row.
+	     : ($w =~ m/both_sides_unresolved/)        ? 'neither side resolved: too little source contig left to run the flank test, and no break on the other side'
+	     # flank_window_truncated is the SIDE-level cause, and today it cannot decide a row on its
+	     # own: every route that sets FLANK_UNTESTABLE also pushes both_sides_unresolved when the
+	     # row ends up UNSCORABLE, so the branch above catches it first. It is kept because the
+	     # alternative is that a change on the search path -- which is not this code -- silently
+	     # returns these rows to 'unclassified'. A defensive branch that names the cause costs one
+	     # regex; a silent 'unclassified' costs an investigation.
+	     : ($w =~ m/flank_window_truncated/)       ? 'the source contig ended inside the flank window, so the flank test had nothing to test'
+	     : 'unclassified';
+}
+
+sub Captain_verdict {
+	# THE CAPTAIN-LEVEL VERDICT, and every captain gets exactly one.
+	#
+	# THE BUG THIS REPLACES: the verdict was assigned only for elementCall in {DIFFERENT_SITE,
+	# DIFFERENT_SITE_WEAK, SAME_SITE, CO_LINEAR}. A captain whose every row was ONE_SIDED,
+	# PARTIAL_COPY, CAPTAIN_ONLY or OVERLONG was 'tested' -- so it was excluded from the untested
+	# list -- and matched no verdict, so it appeared in NO bucket at all while the header printed
+	# n = all captains. On the proto/mini fixture that was 11 + 14 + 10 = 35 buckets printed under
+	# a heading that said 38. The buckets did not sum, and nothing said so.
+	#
+	# PRECEDENCE, strongest evidence first. It is a total order over the whole elementCall
+	# vocabulary, which is what makes "exactly one bucket" true rather than hoped for:
+	#
+	#   RELOCATED                   a copy elsewhere, flanks differ on both sides. The only bucket
+	#                               that licenses a boundary.
+	#   FOUND_SAME_SITE             a copy was found and the flanks agree. A MEASUREMENT: present,
+	#                               has not moved. Never pool it with the untested.
+	#   ONE_SIDED_ONLY              synteny broke on one side and not the other. The element is
+	#                               bounded on one end; that is not a site call, in either direction.
+	#   DIFFERENT_SITE_NOT_ELEMENT  the site test said different site, and the ELEMENT test then
+	#                               rejected what was found -- too little of it (PARTIAL_COPY), too
+	#                               short (CAPTAIN_ONLY) or too long (OVERLONG). Evidence about the
+	#                               captain gene, not about the element having moved.
+	#   NOT_TESTED                  no comparison produced a usable answer. A gap, not a result.
+	#
+	# The first two ranks and their names are unchanged, deliberately: a captain that reaches them
+	# reached them before this fix too, so no already-published count moves. The new ranks sit
+	# strictly below and can only capture captains that previously landed nowhere.
+	my ($r) = @_;
+	my $t = $r->{'tally'};
+	return 'RELOCATED'                  if ($t->{'DIFFERENT_SITE'} || $t->{'DIFFERENT_SITE_WEAK'});
+	return 'FOUND_SAME_SITE'            if ($t->{'SAME_SITE'} || $t->{'CO_LINEAR'});
+	return 'ONE_SIDED_ONLY'             if ($t->{'ONE_SIDED'});
+	return 'DIFFERENT_SITE_NOT_ELEMENT' if ($t->{'PARTIAL_COPY'} || $t->{'CAPTAIN_ONLY'} || $t->{'OVERLONG'});
+	return 'NOT_TESTED'                 if (!$r->{'tested'});
+	# UNREACHABLE TODAY and kept as a tripwire, not as defensive noise: reaching it means the
+	# captain has a non-UNSCORABLE call whose name is in none of the ranks above, i.e. someone added
+	# an elementCall value. Print_absent prints this bucket loudly when it is non-zero, so a new
+	# call name announces itself instead of quietly reopening the leak this sub exists to close.
+	return 'UNCLASSIFIED';
+}
+
+sub Consensus_boundary {
+	# One boundary per captain, taken as the most common breakpoint across all targets that support
+	# a DIFFERENT_SITE call. Consensus across independent copies is the whole point: a boundary seen
+	# once is an alignment, a boundary seen in three unrelated genomes is a property of the element.
+	#
+	# Moved out of Print_bed unchanged -- same gate, same comparators, same support count -- so the
+	# .bed stays byte-identical while the .captains.* files can quote the same numbers instead of
+	# re-deriving them from @calls and risking a different answer for the same captain.
+	my ($r) = @_;
+	return (undef, undef, 0) if (scalar keys %{$r->{'votesL'}} == 0);
+	my ($begin) = sort { $r->{'votesL'}{$b} <=> $r->{'votesL'}{$a} || $a <=> $b } keys %{$r->{'votesL'}};
+	my ($end)   = sort { $r->{'votesR'}{$b} <=> $r->{'votesR'}{$a} || $b <=> $a } keys %{$r->{'votesR'}};
+	return ($begin, $end, $r->{'votesL'}{$begin});
+}
+
+sub Rollup_captains {
+	# ONE aggregation of @calls per captain, computed once and handed to every reporter.
+	#
+	# WHY: .bed, .absent and the per-captain files each used to walk @calls and group it themselves,
+	# so three groupings decided independently what "this captain" means, and nothing forced them to
+	# agree. One roll-up makes a disagreement between the files unrepresentable rather than merely
+	# unlikely.
+	#
+	# EVERY CAPTAIN IN --bed GETS AN ENTRY, including those no comparison ever reached. A captain
+	# missing from a report reads as a captain with a negative result, and it is a captain with no
+	# result -- that conflation is the error this project has had to undo most often.
+	#
+	# nComparisons COUNTS ROWS, AND A ROW IS NOT A COPY. There is at most one row per
+	# (captain, target CONTIG), so a target genome contributing two rows contributed two CONTIGS:
+	# that may be two copies, or one copy split across an assembly join, and the walk cannot
+	# separate them. nTargetGenomes is kept separate for the same reason -- it is the number of
+	# genomes the question was asked in, not the number of places the element is.
+	my ($calls, $capCoords) = @_;
+	my %roll;
+	my $blank = sub {
+		my ($captainID, $genome, $contig, $begin, $end, $strand) = @_;
+		return {
+			captainID => $captainID, srcGenome => $genome, srcContig => $contig,
+			capBegin  => $begin,     capEnd    => $end,    srcStrand => $strand,
+			nComparisons => 0, byGenome => {}, tally => {}, tiers => {},
+			votesL => {}, votesR => {}, tested => 0, reasons => {},
+		};
+	};
+	foreach my $captainID (keys %{$capCoords}) {
+		my ($srcGenome, $srcContig, $capBegin, $capEnd, $capStrand) = @{$capCoords->{$captainID}};
+		$roll{$captainID} = $blank->($captainID, $srcGenome, $srcContig, $capBegin, $capEnd, $capStrand);
+	}
+	foreach my $c (@{$calls}) {
+		my $cap = $c->{'captainID'};
+		# A call for a captain absent from --bed cannot arise, because the chunks are tiled FROM the
+		# bed. Admit it anyway rather than skipping it: the captain count the buckets reconcile
+		# against is the size of this hash, and a silently dropped row would make the reconciliation
+		# agree with itself while disagreeing with the data.
+		$roll{$cap} = $blank->($cap, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'},
+		                       $c->{'srcEnd'}, $c->{'srcStrand'}) if (not exists $roll{$cap});
+		my $r = $roll{$cap};
+		$r->{'nComparisons'}++;
+		push @{$r->{'byGenome'}{$c->{'tgtGenome'}}}, $c;
+		$r->{'tally'}{$c->{'elementCall'}}++;
+		$r->{'tiers'}{$c->{'tier'} // '.'}++;
+		# A captain is TESTED when at least one comparison it took part in produced a usable answer.
+		# That is different from a captain that was tested and found to sit at the same site -- the
+		# second is a measurement, the first is a gap.
+		if ($c->{'elementCall'} eq 'UNSCORABLE') {
+			$r->{'reasons'}{Unpowered_reason($c->{'warnings'})}++;
+		} else {
+			$r->{'tested'} = 1;
+		}
+		# the consensus vote, gated exactly as Print_bed gated it inline: DIFFERENT_SITE only, and
+		# both edges measured, because a captain-floor edge is not a boundary
+		if ($c->{'elementCall'} eq 'DIFFERENT_SITE' && $c->{'measuredL'} && $c->{'measuredR'}) {
+			$r->{'votesL'}{$c->{'srcBegin'}}++;
+			$r->{'votesR'}{$c->{'srcEnd'}}++;
+		}
+	}
+	foreach my $cap (keys %roll) {
+		my $r = $roll{$cap};
+		$r->{'nTargetGenomes'} = scalar keys %{$r->{'byGenome'}};
+		$r->{'reasons'}{'no target genome carried a comparable copy of this element'}++
+			if ($r->{'nComparisons'} == 0);
+		$r->{'verdict'} = Captain_verdict($r);
+		($r->{'consensusBegin'}, $r->{'consensusEnd'}, $r->{'consensusSupport'}) = Consensus_boundary($r);
+	}
+	return(\%roll);
+}
+
+sub Reason_list {
+	# Reasons for one captain, commonest first. The `|| $a cmp $b` is not tidiness: without it ties
+	# are broken by perl's hash order, which is randomised per process, so two runs over identical
+	# input wrote different reason strings into the .absent file and any diff of two runs was noise.
+	my ($r) = @_;
+	return sort { $r->{'reasons'}{$b} <=> $r->{'reasons'}{$a} || $a cmp $b } keys %{$r->{'reasons'}};
+}
+
 sub Print_absent {
 	# WHY A CAPTAIN HAS NO POWER TO TEST FLANK DIVERGENCE -- stated per captain, in the output.
 	#
@@ -1801,33 +1990,13 @@ sub Print_absent {
 	# A captain is UNPOWERED when no comparison it took part in produced a usable answer. That is
 	# different from a captain that was tested and found to sit at the same site -- the second is a
 	# measurement, the first is a gap.
-	my ($calls, $capCoords, $contigLength, $opts, $outfile) = @_;
+	#
+	# The grouping, the reason ladder and the verdict all come from Rollup_captains now. This sub
+	# formats them; it does not decide them, and it no longer walks @calls at all.
+	my ($roll, $outfile) = @_;
 	my ($OUT) = Open_FH($outfile);
 
-	my (%tested, %reasons, %ntgt);
-	foreach my $c (@{$calls}) {
-		my $cap = $c->{'captainID'};
-		$ntgt{$cap}++;
-		if ($c->{'elementCall'} ne 'UNSCORABLE') { $tested{$cap} = 1; next; }
-		my $w = $c->{'warnings'};
-		my $r = ($w =~ m/fragmented_assembly/)          ? 'target assembly too fragmented to hold element+flank'
-		      : ($w =~ m/truncated_by_assembly_join/)   ? 'element continues on another contig; no hop was licensed'
-		      : ($w =~ m/assembly_gap/)                 ? 'source sequence is a run of Ns here'
-		      : ($w =~ m/contig_edge/)                  ? 'ran off the target contig before reaching a flank'
-		      : ($w =~ m/no_colinear_chunk/)            ? 'captain aligned but no flanking chunk did'
-		      : 'unclassified';
-		$reasons{$cap}{$r}++;
-	}
-
-	# captains that appear in the BED but never produced a single comparison: no target carried a
-	# recognisable copy, so the question was never askable
-	foreach my $cap (keys %{$capCoords}) {
-		$ntgt{$cap} = 0 if (not exists $ntgt{$cap});
-		$reasons{$cap}{'no target genome carried a comparable copy of this element'}++
-			if ($ntgt{$cap} == 0);
-	}
-
-	my @unpowered = grep { !$tested{$_} } sort keys %reasons;
+	my @unpowered = grep { !$roll->{$_}->{'tested'} } sort keys %{$roll};
 	print $OUT "# NO POWER TO TEST FLANK DIVERGENCE, per captain.\n";
 	print $OUT "# NOTE a captain absent from this file is not automatically boundary-evidenced: a\n";
 	print $OUT "# copy found at the SAME site confirms the element exists but yields no edge, since\n";
@@ -1838,34 +2007,60 @@ sub Print_absent {
 	print $OUT "captainID\tn_comparisons\twhy_no_power\n";
 	my %tally;
 	foreach my $cap (@unpowered) {
-		my @r = sort { $reasons{$cap}{$b} <=> $reasons{$cap}{$a} } keys %{$reasons{$cap}};
+		my @r = Reason_list($roll->{$cap});
 		$tally{$r[0]}++;
-		print $OUT join("\t", $cap, ($ntgt{$cap} // 0), join("; ", @r)), "\n";
+		print $OUT join("\t", $cap, $roll->{$cap}->{'nComparisons'}, join("; ", @r)), "\n";
 	}
 	close($OUT);
 
-	# THE THREE-WAY VERDICT, per captain. "No copy found" and "copy found, flanks agree" are
+	# THE VERDICT, per captain, AND IT NOW SUMS. "No copy found" and "copy found, flanks agree" are
 	# completely different results and must not share a bucket: the first is absence of evidence,
 	# the second is evidence of absence -- the element is present in another genome and has NOT
 	# moved. Only the second belongs in a denominator of elements that could have relocated.
-	my (%verdict);
-	foreach my $c (@{$calls}) {
-		my $cap = $c->{'captainID'};
-		my $e = $c->{'elementCall'};
-		if ($e eq 'DIFFERENT_SITE' || $e eq 'DIFFERENT_SITE_WEAK') { $verdict{$cap} = 'RELOCATED'; }
-		elsif (($e eq 'SAME_SITE' || $e eq 'CO_LINEAR') && ($verdict{$cap} // '') ne 'RELOCATED') {
-			$verdict{$cap} = 'FOUND_SAME_SITE';
-		}
+	#
+	# It was a THREE-way verdict printed under a header that counted ALL captains, and the two are
+	# not the same set: see Captain_verdict for the classes that fell through. The reconciliation
+	# line below is printed every run precisely so that a bucket set which stops covering the
+	# captains announces itself in the run log rather than in someone's spreadsheet six weeks later.
+	my (%bucket, $nTested);
+	foreach my $cap (keys %{$roll}) {
+		$bucket{$roll->{$cap}->{'verdict'}}++;
+		$nTested++ if ($roll->{$cap}->{'tested'});
 	}
-	my ($nRel, $nSame) = (0, 0);
-	foreach my $v (values %verdict) { $nRel++ if ($v eq 'RELOCATED'); $nSame++ if ($v eq 'FOUND_SAME_SITE'); }
+	$nTested = 0 if (not defined $nTested);
+	my $nRel   = $bucket{'RELOCATED'}       || 0;
+	my $nSame  = $bucket{'FOUND_SAME_SITE'} || 0;
+	my $nTotal = scalar keys %{$roll};
 
-	my $nTested = scalar keys %tested;
-	my $nTotal  = scalar keys %{$capCoords};
+	# fixed order, with the descriptions the classes are defined by. UNCLASSIFIED is last and is
+	# printed ONLY when non-zero -- it means an elementCall exists that Captain_verdict has never
+	# heard of, which is a code defect and is labelled as one.
+	my @order = (
+		['RELOCATED',                  'a copy was found and the flanks DIFFER'],
+		['FOUND_SAME_SITE',            'a copy was found and the flanks AGREE -- present, has not moved'],
+		['ONE_SIDED_ONLY',             'synteny broke on ONE side only -- bounded, but not a site call'],
+		['DIFFERENT_SITE_NOT_ELEMENT', 'flanks differ, but what is there failed the element test'],
+		['NOT_TESTED',                 'no comparison could be made; nothing was measured'],
+		['UNCLASSIFIED',               '*** an elementCall no verdict branch covers -- FIX Captain_verdict'],
+	);
 	printf("\n=== WHAT WAS FOUND, per captain (n=%d) ===\n", $nTotal);
-	printf("  %5d RELOCATED        a copy was found and the flanks DIFFER\n", $nRel);
-	printf("  %5d FOUND_SAME_SITE  a copy was found and the flanks AGREE -- present, has not moved\n", $nSame);
-	printf("  %5d NOT TESTED       no comparison could be made; nothing was measured\n", scalar @unpowered);
+	my $nBucketed = 0;
+	foreach my $b (@order) {
+		my ($name, $desc) = @{$b};
+		my $n = $bucket{$name} || 0;
+		$nBucketed += $n;
+		next if ($n == 0 && $name eq 'UNCLASSIFIED');
+		printf("  %5d %-26s %s\n", $n, $name, $desc);
+	}
+	# THE RECONCILIATION. Every captain in --bed lands in exactly one bucket above, so this is an
+	# identity and not a summary; it is printed because the version without it was wrong for months.
+	printf("  %5s %-26s %s\n", '-----', '', '');
+	printf("  %5d %-26s %s\n", $nBucketed, 'TOTAL',
+	       ($nBucketed == $nTotal) ? "= $nTotal captains in --bed (buckets reconcile)"
+	                               : "*** DOES NOT MATCH the $nTotal captains in --bed ***");
+	print  "  *** THE BUCKETS DO NOT SUM TO THE CAPTAIN COUNT. Some captain is being reported in no\n"
+	     . "  *** bucket, or in two. Do not use any per-captain rate from this run.\n"
+		if ($nBucketed != $nTotal);
 	print  "\n  ONLY THE RELOCATED SET HAS CALLABLE EDGES. presence/PRESENCE locates a boundary by\n";
 	print  "  finding where two copies STOP sharing sequence, so it needs the flanks to differ. Where\n";
 	print  "  they agree there is no transition to find: the element is confirmed present, and its\n";
@@ -1876,11 +2071,23 @@ sub Print_absent {
 	       $nRel, ($nRel + $nSame) || 1, 100 * $nRel / (($nRel + $nSame) || 1));
 	printf("  asked. Using %d as the denominator instead would understate it by %.0f%%.\n",
 	       $nTotal, 100 * ($nRel / (($nRel + $nSame) || 1) - $nRel / ($nTotal || 1)));
+	# THE DENOMINATOR IS UNCHANGED BY THE BUCKET FIX, deliberately -- it is RELOCATED +
+	# FOUND_SAME_SITE and nothing else, exactly as before, so no rate already quoted from this
+	# module moves. What changed is that the excluded captains are now COUNTED and named above
+	# instead of vanishing. They stay out on their merits: ONE_SIDED_ONLY did not decide same-site
+	# vs different-site in either direction, and DIFFERENT_SITE_NOT_ELEMENT found something at a
+	# different site that is not a copy of the element, so neither is evidence that the ELEMENT
+	# moved or that it did not.
+	printf("  That denominator excludes %d captain(s) in ONE_SIDED_ONLY and %d in\n",
+	       ($bucket{'ONE_SIDED_ONLY'} || 0), ($bucket{'DIFFERENT_SITE_NOT_ELEMENT'} || 0));
+	print  "  DIFFERENT_SITE_NOT_ELEMENT: compared, but the comparison decided neither way.\n";
 	printf("\n%d of %d captains could be tested for flank divergence; %d could NOT.\n",
 	       $nTested, $nTotal, scalar @unpowered);
 	if (scalar @unpowered > 0) {
 		print "  No power to test these, because:\n";
-		foreach my $r (sort { $tally{$b} <=> $tally{$a} } keys %tally) {
+		# `|| $a cmp $b` for the same reason as Reason_list: without it, equal counts print in
+		# perl's randomised hash order and two runs of the same input disagree.
+		foreach my $r (sort { $tally{$b} <=> $tally{$a} || $a cmp $b } keys %tally) {
 			printf("    %5d captains  %s\n", $tally{$r}, $r);
 		}
 		print "  Listed in $outfile. They were NOT tested -- do not read them as evidence that\n";
@@ -1914,29 +2121,225 @@ sub Print_stats {
 	print "  (UNSCORABLE is not a negative result: it means the comparison could not be made,\n   usually because a contig ended before synteny broke.)\n";
 }
 
-sub Print_bed {
-	my ($calls, $outfile, $SEP) = @_;
-	my ($OUT) = Open_FH($outfile);
-	# one boundary per captain, taken as the most common breakpoint across all targets that
-	# support a DIFFERENT_SITE call. Consensus across independent copies is the whole point:
-	# a boundary seen once is an alignment, a boundary seen in three unrelated genomes is a
-	# property of the element.
-	my (%votesL, %votesR, %meta);
-	foreach my $c (@{$calls}) {
-		next if ($c->{'elementCall'} ne 'DIFFERENT_SITE');
-		next if (!$c->{'measuredL'} || !$c->{'measuredR'}); # a captain-floor edge is not a boundary
-		$votesL{$c->{'captainID'}}{$c->{'srcBegin'}}++;
-		$votesR{$c->{'captainID'}}{$c->{'srcEnd'}}++;
-		$meta{$c->{'captainID'}} = [$c->{'srcContig'}, $c->{'srcStrand'}];
+sub Json_num {
+	# JSON::PP types a scalar by how perl last used it, so a coordinate read out of a BED as text
+	# encodes as "1453996" while a counter encodes as 1453996 -- the same kind of field, two JSON
+	# types, in one file. A consumer writing `rec["begin"] > x` then compares strings in python and
+	# gets a plausible wrong answer. Force the type here rather than leaving it to whichever code
+	# path last touched the value.
+	#
+	# '.' is relocate's in-band "no value" (an undefined target edge, an unresolved side) and it
+	# becomes JSON null, because a coordinate column that is sometimes a number and sometimes the
+	# string "." is exactly what this file exists to stop shipping.
+	my ($v) = @_;
+	return undef if (not defined $v);
+	return undef if ($v eq '.' || $v eq '');
+	return 0 + $v;
+}
+
+sub Json_str {
+	# same in-band-missing rule for the string fields, so "warnings": null means none rather than
+	# a consumer having to know that "." is the sentinel.
+	#
+	# THE GUARD IS TWO STATEMENTS, NOT ONE. `not defined $v || $v eq '.'` binds as
+	# `not (defined($v) || ...)`, because `not` sits below `||` -- so a defined "." made the whole
+	# condition FALSE and the sentinel shipped as the JSON string ".". Clean run, exit 0; found by
+	# reading the emitted JSON, not by perl.
+	my ($v) = @_;
+	return undef if (not defined $v);
+	return undef if ($v eq '.' || $v eq '');
+	return "$v";
+}
+
+sub Print_captains {
+	# THE PER-CAPTAIN VIEW, in both formats, from ONE walk of the roll-up.
+	#
+	# Everything upstream of this is per-comparison: .stats has one row per (captain, target
+	# contig), so every consumer that wanted a per-captain answer re-aggregated it, and each did so
+	# slightly differently. This is that aggregation, emitted once.
+	#
+	# UNPOWERED AND UNSCORABLE CAPTAINS APPEAR HERE, with verdict=NOT_TESTED and the reason filled
+	# in. Omitting them is the error this project has had to undo most often: a captain missing
+	# from a per-captain file reads as a captain that was tested and found not to have moved, and
+	# it is a captain that was never tested at all.
+	#
+	# TSV and JSON carry the same facts at different resolutions -- the TSV summarises each target
+	# genome as call/tier, the JSON keeps every comparison -- and both are written from the same
+	# structure in one pass, so they cannot disagree about a captain.
+	my ($roll, $tsvFile, $jsonFile) = @_;
+
+	# The .captains.tsv layout. APPEND-ONLY from the day anything reads it, on the same rule and
+	# for the same reason as Print_stats: a mid-record insert shifts every consumer's positional
+	# read onto a neighbouring column of the same type and raises nothing.
+	#
+	# nTargetGenomes and nComparisons ARE SEPARATE COLUMNS AND NEITHER IS A COPY COUNT.
+	# nComparisons is rows, and there is at most one row per (captain, target CONTIG) -- so a
+	# genome contributing two rows contributed two contigs, which may be two copies or one copy
+	# split across an assembly join. The walk cannot tell those apart, so nothing here may be
+	# summed into "how many copies exist".
+	#
+	# DECLARED INSIDE THE SUB, and that is not style. As a file-scope `my` it sat below `main: {}`
+	# in this script, so its initialiser did not run until main had already returned: during the
+	# run the array was EMPTY, the header printed as a bare "#" and every data row printed as an
+	# empty line. No warning, no error, exit 0, a 457-byte file -- caught only because the check
+	# counted the fields in each row against the header instead of checking that a file appeared.
+	my @COLS = qw(
+		captainID srcGenome srcContig capBegin capEnd srcStrand
+		verdict nTargetGenomes nComparisons elementCalls tiers
+		consensusContig consensusBegin consensusEnd consensusSupport
+		unpoweredReason perTargetGenome
+	);
+
+	my ($TSV) = Open_FH($tsvFile);
+	# NOT written as one "#captainID\t..." literal on purpose. test_relocate_schema.py finds the
+	# stats layout by scanning this file for the FIRST line starting `print $OUT "#captainID` and
+	# the FIRST `print $OUT join(` line mentioning captainID, then checks the two against each
+	# other. A second literal header of that shape anywhere in this file would hand the tripwire
+	# the wrong pair and fail a green schema. Building the header from @COLS keeps both
+	# patterns unique to Print_stats -- and keeps header and row provably parallel here, which is
+	# the property that test is checking for in the first place.
+	print $TSV "# per captain, one row each, EVERY captain in --bed including the untested ones.\n";
+	print $TSV "# nComparisons counts (captain, target contig) comparisons. It is NOT a copy count:\n";
+	print $TSV "# a target genome with two comparisons has two CONTIGS carrying a match, which may be\n";
+	print $TSV "# two copies or one copy split across an assembly join. This module cannot tell.\n";
+	print $TSV "# verdict=NOT_TESTED means nothing was measured -- never read it as 'has not moved'.\n";
+	print $TSV '#' . join("\t", @COLS) . "\n";
+
+	my (@docCaptains, %bucket);
+	my $nComparisonsAll = 0;
+	foreach my $captainID (nsort keys %{$roll}) {
+		my $r = $roll->{$captainID};
+		$bucket{$r->{'verdict'}}++;
+		$nComparisonsAll += $r->{'nComparisons'};
+
+		# per target genome, in a stable order, with every comparison it contributed
+		my (@perGenomeTsv, @perGenomeJson);
+		foreach my $g (nsort keys %{$r->{'byGenome'}}) {
+			my @cs = sort { ncmp($a->{'tgtContig'}, $b->{'tgtContig'}) } @{$r->{'byGenome'}{$g}};
+			push @perGenomeTsv, sprintf("%s=%d:%s", $g, scalar @cs,
+				join(",", map { "$_->{'elementCall'}/$_->{'tier'}" } @cs));
+			push @perGenomeJson, {
+				genome        => "$g",
+				nComparisons  => scalar @cs,
+				comparisons   => [ map { {
+					tgtContig        => Json_str($_->{'tgtContig'}),
+					tgtBegin         => Json_num($_->{'tgtBegin'}),
+					tgtEnd           => Json_num($_->{'tgtEnd'}),
+					srcBegin         => Json_num($_->{'srcBegin'}),
+					srcEnd           => Json_num($_->{'srcEnd'}),
+					sharedSpan       => Json_num($_->{'sharedSpan'}),
+					siteCall         => Json_str($_->{'siteCall'}),
+					elementCall      => Json_str($_->{'elementCall'}),
+					tier             => Json_str($_->{'tier'}),
+					measuredL        => Json_num($_->{'measuredL'}),
+					measuredR        => Json_num($_->{'measuredR'}),
+					intCov           => Json_num($_->{'intCov'}),
+					unresolvedSide   => Json_str($_->{'unresolvedSide'}),
+					unresolvedReason => Json_str($_->{'unresolvedReason'}),
+					unresolvedSpanBp => Json_num($_->{'unresolvedSpanBp'}),
+					warnings         => Json_str($_->{'warnings'}),
+				} } @cs ],
+			};
+		}
+		my @reasons = $r->{'tested'} ? () : Reason_list($r);
+		my $elementCalls = join(",", map { "$_:$r->{'tally'}{$_}" } sort keys %{$r->{'tally'}});
+		my $tierCalls    = join(",", map { "$_:$r->{'tiers'}{$_}" } sort keys %{$r->{'tiers'}});
+		# a consensus boundary exists only where DIFFERENT_SITE rows measured BOTH edges, so its
+		# contig is stated only when there is one to state
+		my $hasCons = defined $r->{'consensusBegin'};
+
+		my %row = (
+			captainID        => $captainID,
+			srcGenome        => $r->{'srcGenome'},
+			srcContig        => $r->{'srcContig'},
+			capBegin         => $r->{'capBegin'},
+			capEnd           => $r->{'capEnd'},
+			srcStrand        => $r->{'srcStrand'},
+			verdict          => $r->{'verdict'},
+			nTargetGenomes   => $r->{'nTargetGenomes'},
+			nComparisons     => $r->{'nComparisons'},
+			elementCalls     => (scalar keys %{$r->{'tally'}}) ? $elementCalls : '.',
+			tiers            => (scalar keys %{$r->{'tiers'}})  ? $tierCalls    : '.',
+			consensusContig  => $hasCons ? $r->{'srcContig'}         : '.',
+			consensusBegin   => $hasCons ? $r->{'consensusBegin'}    : '.',
+			consensusEnd     => $hasCons ? $r->{'consensusEnd'}      : '.',
+			consensusSupport => $hasCons ? $r->{'consensusSupport'}  : '.',
+			unpoweredReason  => (scalar @reasons) ? join("; ", @reasons) : '.',
+			perTargetGenome  => (scalar @perGenomeTsv) ? join(";", @perGenomeTsv) : '.',
+		);
+		print $TSV join("\t", map { $row{$_} } @COLS), "\n";
+
+		push @docCaptains, {
+			captainID       => "$captainID",
+			source          => {
+				genome => Json_str($r->{'srcGenome'}), contig => Json_str($r->{'srcContig'}),
+				begin  => Json_num($r->{'capBegin'}),  end    => Json_num($r->{'capEnd'}),
+				strand => Json_str($r->{'srcStrand'}),
+			},
+			verdict          => "$r->{'verdict'}",
+			nTargetGenomes   => 0 + $r->{'nTargetGenomes'},
+			nComparisons     => 0 + $r->{'nComparisons'},
+			tested           => $r->{'tested'} ? JSON::PP::true : JSON::PP::false,
+			unpoweredReason  => (scalar @reasons) ? join("; ", @reasons) : undef,
+			consensusBoundary => $hasCons ? {
+				contig  => Json_str($r->{'srcContig'}),
+				begin   => Json_num($r->{'consensusBegin'}),
+				end     => Json_num($r->{'consensusEnd'}),
+				support => 0 + $r->{'consensusSupport'},
+			} : undef,
+			targetGenomes    => \@perGenomeJson,
+		};
 	}
+	close($TSV);
+
+	my %doc = (
+		nCaptains       => 0 + scalar keys %{$roll},
+		nComparisons    => 0 + $nComparisonsAll,
+		verdictCounts   => { map { $_ => 0 + $bucket{$_} } keys %bucket },
+		notes           => [
+			"one entry per captain in --bed, including captains no comparison could reach",
+			"nComparisons counts (captain, target contig) comparisons and is NOT a copy count: a "
+			. "repeated target genome is a second contig, which may be a second copy or one copy "
+			. "split across an assembly join, and this module cannot separate them",
+			"verdict=NOT_TESTED means nothing was measured; it is not evidence the element has not moved",
+			"tier=GOLD alongside elementCall=PARTIAL_COPY/CAPTAIN_ONLY/OVERLONG is expected, not a "
+			. "bug: the tier is fixed from the site call and the element call is downgraded after it",
+		],
+		captains        => \@docCaptains,
+	);
+	# ->canonical(1) is what makes two runs byte-comparable: without it the key order inside every
+	# object follows perl's per-process randomised hash order. The array order is already fixed by
+	# the nsort above. pretty() costs bytes and buys a file that `git diff` can actually show.
+	my ($JSN) = Open_FH($jsonFile);
+	print $JSN JSON::PP->new->canonical(1)->pretty->encode(\%doc);
+	close($JSN);
+
+	printf("%d captains written to %s and %s (%d comparisons rolled up; a comparison is not a copy)\n",
+	       scalar keys %{$roll}, $tsvFile, $jsonFile, $nComparisonsAll);
+}
+
+sub Print_bed {
+	# One consensus boundary per captain. The vote and its comparators moved to Rollup_captains /
+	# Consensus_boundary; this sub is now formatting only, so the .bed, the .absent and the
+	# .captains.* files quote ONE answer per captain instead of three independently derived ones.
+	#
+	# The output is byte-identical to the inline version and that is verified with cmp on the
+	# proto/mini fixture, not asserted:
+	#   - the captain SET is the same, because %meta was keyed by exactly the rows that cast a vote,
+	#     and a captain with no votes has an empty votesL and is skipped here;
+	#   - the ORDER is the same, because nsort over a superset filtered down equals nsort over the
+	#     subset;
+	#   - contig and strand are the same, because Call_breakpoints copies both straight out of
+	#     capCoords into every row of that captain, which is where the roll-up reads them.
+	my ($roll, $outfile, $SEP) = @_;
+	my ($OUT) = Open_FH($outfile);
 	my $n = 0;
-	foreach my $captainID (nsort keys %meta) {
-		my ($contigID, $strand) = @{$meta{$captainID}};
-		my ($begin) = sort {$votesL{$captainID}{$b} <=> $votesL{$captainID}{$a} || $a <=> $b} keys %{$votesL{$captainID}};
-		my ($end)   = sort {$votesR{$captainID}{$b} <=> $votesR{$captainID}{$a} || $b <=> $a} keys %{$votesR{$captainID}};
-		my $support = $votesL{$captainID}{$begin};
+	foreach my $captainID (nsort keys %{$roll}) {
+		my $r = $roll->{$captainID};
+		next if (not defined $r->{'consensusBegin'});
 		my $regionID = "${captainID}|relocate";
-		print $OUT join("\t", $contigID, $begin, $end, $captainID, 'relocate', $strand, $regionID, "SUPPORT=${support};"), "\n";
+		print $OUT join("\t", $r->{'srcContig'}, $r->{'consensusBegin'}, $r->{'consensusEnd'}, $captainID,
+			'relocate', $r->{'srcStrand'}, $regionID, "SUPPORT=$r->{'consensusSupport'};"), "\n";
 		$n++;
 	}
 	close($OUT);
