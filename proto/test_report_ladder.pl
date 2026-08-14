@@ -103,5 +103,36 @@ my @W = (
 foreach my $w (@W) { is(Unpowered_reason($w->[0]), $w->[1], "warnings=$w->[0]") }
 is(Unpowered_reason('.'), 'unclassified', "a row with no warnings still gets a label, not undef");
 
+# ---------------------------------------------------------------------------------------------
+# CONSENSUS_BOUNDARY -- the case NO FIXTURE REACHES.
+#
+# Print_bed was verified byte-identical after Consensus_boundary was extracted, and that check
+# could NOT have failed: across all 143 proto/**/*.relocate.stats every captain casts exactly ONE
+# vote, so the count comparator and both tie-breaks are never executed. An adversarial review
+# proved it by inverting the comparator so the LEAST-supported boundary wins -- the .bed, .stats,
+# .captains.tsv, .captains.json and .absent all stayed byte-identical on both fixtures. "Moved out
+# verbatim, verified by cmp" was therefore established only for the degenerate n=1 case.
+#
+# These probes exercise what the fixtures cannot: a real vote count, and both tie-breaks. Note the
+# tie-break is ASYMMETRIC BY DESIGN -- L takes the LOWEST coordinate ($a <=> $b) and R the HIGHEST
+# ($b <=> $a) -- so a tie WIDENS the element rather than narrowing it. That is the conservative
+# direction for a boundary claim and it was previously undocumented.
+{
+	my $r1 = { votesL => {1000 => 3, 900 => 1}, votesR => {2000 => 3, 2100 => 1} };
+	my ($b, $e, $sup) = Consensus_boundary($r1);
+	is($b,   1000, 'consensus L takes the most-supported breakpoint, not the lowest');
+	is($e,   2000, 'consensus R takes the most-supported breakpoint, not the highest');
+	is($sup, 3,    'support is the winning L vote count');
+
+	# ties: equal support on both sides. L must widen left, R must widen right.
+	my $r2 = { votesL => {1000 => 2, 900 => 2}, votesR => {2000 => 2, 2100 => 2} };
+	my ($b2, $e2) = Consensus_boundary($r2);
+	is($b2, 900,  'L tie-break takes the LOWER coordinate (a tie widens the element)');
+	is($e2, 2100, 'R tie-break takes the HIGHER coordinate (a tie widens the element)');
+
+	my ($b3, $e3, $s3) = Consensus_boundary({ votesL => {}, votesR => {} });
+	is($s3, 0, 'no votes yields zero support rather than a bogus boundary');
+}
+
 print "\n", ($fail ? "$fail FAILURE(S)\n" : "ALL LADDER CHECKS PASSED\n");
 exit($fail ? 1 : 0);

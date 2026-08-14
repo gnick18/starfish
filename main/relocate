@@ -1679,7 +1679,13 @@ sub Load_contig {
 	# Read ONE contig out of a FASTA without holding the rest. Used by the refinement pass for
 	# target genomes, whose sequence is deliberately not kept in memory.
 	my ($path, $wantID) = @_;
-	return undef if (not defined $path || ! -s $path);
+	# TWO STATEMENTS, for the same reason as the 200 bp filter below: `not defined $path || ! -s
+	# $path` binds as `not (defined($path) || (! -s $path))` and is always false. Impact here is
+	# benign -- an undef path fails the open and a zero-byte file yields "" which the final ternary
+	# turns into undef anyway -- but the guard was doing nothing, and leaving one instance of a trap
+	# in place after fixing its twin is how the trap comes back.
+	return undef if (not defined $path);
+	return undef if (! -s $path);
 	my ($seq, $on) = ("", 0);
 	open(my $FA, '<', $path) or return undef;
 	while (my $line = <$FA>) {
