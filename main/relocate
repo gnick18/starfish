@@ -862,13 +862,20 @@ sub Call_breakpoints {
 			} else {
 				$siteCall = 'ONE_SIDED';
 				# ONE_SIDED is reportable, but never without saying WHICH side is open and why.
-				# MEASURED over the whole 829-genus corpus (157,253 rows): all 1,751 ONE_SIDED rows
-				# are exactly one break side + one CO_LINEAR side, 100% of them carry tiling_limit,
-				# and ZERO carry contig_edge. A contig break cannot produce ONE_SIDED -- it sets
-				# UNSCORABLE at the top of this chain (95.9% of the 94,464 UNSCORABLE rows) and
-				# short-circuits. So "the assembly ran out" is NOT an available explanation here,
-				# and offering it as one would send a user looking for the wrong problem.
-				# The only cause is: synteny never broke on that side before the tiling ceiling.
+				#
+				# THIS BRANCH IS NOW ONE OF TWO ROUTES TO ONE_SIDED. The other is the
+				# FLANK_UNTESTABLE branch above, which sets unresolvedReason=flank_window_truncated.
+				# The measurement below predates that branch and describes the class as it was when
+				# the ONLY route was this one -- do not read it as a statement about ONE_SIDED today.
+				#
+				# MEASURED on the 829-genus corpus (157,253 rows) BEFORE FLANK_UNTESTABLE existed:
+				# all 1,751 ONE_SIDED rows were exactly one break side + one CO_LINEAR side, 100%
+				# carried tiling_limit and ZERO carried contig_edge. That last part still holds and
+				# is the useful half: a contig break cannot produce ONE_SIDED by EITHER route -- it
+				# sets UNSCORABLE at the top of this chain (95.9% of the 94,464 UNSCORABLE rows) and
+				# short-circuits. So "the assembly ran out" is never the explanation, and offering
+				# it would send a user after the wrong problem.
+				# The cause HERE is: synteny never broke on that side before the tiling ceiling.
 				$unresolvedSide = ($sideCall{'L'} eq 'CO_LINEAR') ? 'L' : 'R';
 				$unresolvedSpan = $res{$unresolvedSide}->{'nColinear'} * $chunkSize;
 				$unresolvedReason = 'colinear_to_tiling_limit';
@@ -1024,9 +1031,6 @@ sub Call_breakpoints {
 	return(\@calls);
 }
 
-sub Walk_side {
-	# Walk chunks outward from the captain on one side and find where co-linearity with one
-	# target contig stops. Co-linear means: consecutive chunks land on that contig, in consistent
 sub Elsewhere_block {
 	# The largest number of elsewhere-chunks that fall inside ONE window of $span bp on a single
 	# target contig. ORDER-FREE by design: a Starship rearranges its cargo internally, so the
@@ -1050,6 +1054,9 @@ sub Elsewhere_block {
 	return $best;
 }
 
+sub Walk_side {
+	# Walk chunks outward from the captain on one side and find where co-linearity with one
+	# target contig stops. Co-linear means: consecutive chunks land on that contig, in consistent
 	# order, in one orientation, with target gaps no larger than --maxjump.
 	my ($sideChunks, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $nSteps, $ambiguous, $capHit, $tGenome, $SEP, $maxGapChunks, $maxHopPlaces, $minHopConfirm, $doResume, $resumeAnchor, $maxResumes, $resumeGapLimit) = @_;
 	$maxHopPlaces = 3 if (not defined $maxHopPlaces);
@@ -1326,7 +1333,13 @@ sub Elsewhere_block {
 				next if ($k <= $lastK || $k > $lastK + 4);
 				my $chunkID = $sideChunks->{$k};
 				next if (not exists $hits->{$chunkID});
-				foreach my $c (keys %{$hits->{$chunkID}}) {
+				# SORTED, because this loop picks ONE contig and then lasts, and which one it picks
+				# changes $cont -- which gates stopReason='assembly_join' and therefore UNSCORABLE.
+				# Under bare `keys` the choice follows perl's per-process hash seed, so the same
+				# input could produce different calls between runs and an A/B comparison could not
+				# tell a real regression from seed noise. Plain sort, not nsort: the goal is a
+				# stable order, not a human-friendly one, and this runs per chunk.
+				foreach my $c (sort keys %{$hits->{$chunkID}}) {
 					next if ($c eq $tContig);
 					my ($cg) = split/\Q$SEP\E/, $c;
 					next if ($cg ne $tGenome);
@@ -1403,7 +1416,11 @@ sub Elsewhere_block {
 			if (not defined $cands) {
 				if ($inGenome) {
 					$elsewhere++;
-					foreach my $c (keys %{$anyHit}) {
+					# SORTED for the same reason as the assembly-join loop above: this picks one
+					# contig and lasts, and the position it records flows into @elsewhereAt ->
+					# Elsewhere_block -> the ewBlock >= --minelsewhere gate that decides
+					# DIFFERENT_SITE. Hash order here would make the GOLD call seed-dependent.
+					foreach my $c (sort keys %{$anyHit}) {
 						my ($cg) = split/\Q$SEP\E/, $c;
 						next if ($cg ne $tGenome);
 						my $h = $anyHit->{$c}->[0];
@@ -1874,10 +1891,18 @@ sub Print_absent {
 sub Print_stats {
 	my ($calls, $outfile, $minElementLength, $maxElementLength) = @_;
 	my ($OUT) = Open_FH($outfile);
-	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\tewBlockL\tewBlockR\tflankAlnL\tflankAlnR\tnHopsL\tnHopsR\trefinedL\trefinedR\tcapAnchors\tintCov\tsideCallL\tsideCallR\tsiteCall\ttier\tunresolvedSide\tunresolvedReason\tunresolvedSpanBp\telementCall\tmeasuredL\tmeasuredR\twarnings\tnResumes\tresumeShiftBp\tmaxResumeGapBp\n";
+	# COLUMN ORDER IS APPEND-ONLY, AND THAT IS A HARD RULE, NOT A STYLE PREFERENCE.
+	# Indices 0-31 below are byte-identical to the layout that produced the 157,253-row corpus
+	# (fork commit 0878762, still deployed as the UNTRACKED Integration/engineswap/relocate).
+	# Ten Python consumers index that layout POSITIONALLY. When ewBlock/tier/unresolved* were
+	# first added they went in MID-RECORD, shifting 15 columns from idx 17 on; the worst landing
+	# was elementCall(28) reading sideCallR, and since those share a vocabulary (DIFFERENT_SITE /
+	# SAME_SITE / UNSCORABLE) it yields wrong values with no exception raised anywhere.
+	# Anything new goes AFTER idx 40. Never in the middle.
+	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\tflankAlnL\tflankAlnR\tnHopsL\tnHopsR\trefinedL\trefinedR\tcapAnchors\tintCov\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\tnResumes\tresumeShiftBp\tmaxResumeGapBp\tewBlockL\tewBlockR\ttier\tunresolvedSide\tunresolvedReason\tunresolvedSpanBp\n";
 	my %tally;
 	foreach my $c (@{$calls}) {
-		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'ewBlockL'}, $c->{'ewBlockR'}, $c->{'flankAlnL'}, $c->{'flankAlnR'}, $c->{'nHopsL'}, $c->{'nHopsR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'intCov'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'tier'}, $c->{'unresolvedSide'}, $c->{'unresolvedReason'}, $c->{'unresolvedSpanBp'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}, $c->{'nResumes'}, $c->{'resumeShiftBp'}, $c->{'maxResumeGapBp'}), "\n";
+		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'flankAlnL'}, $c->{'flankAlnR'}, $c->{'nHopsL'}, $c->{'nHopsR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'intCov'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}, $c->{'nResumes'}, $c->{'resumeShiftBp'}, $c->{'maxResumeGapBp'}, $c->{'ewBlockL'}, $c->{'ewBlockR'}, $c->{'tier'}, $c->{'unresolvedSide'}, $c->{'unresolvedReason'}, $c->{'unresolvedSpanBp'}), "\n";
 		$tally{$c->{'elementCall'}}++;
 	}
 	close($OUT);
