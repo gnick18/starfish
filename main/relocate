@@ -1744,7 +1744,17 @@ sub Flank_homology {
 	my ($aln, $best) = (0, 0);
 	foreach my $line (split/\n/, $out) {
 		my ($len, $pid) = split/\t/, $line;
-		next if (not defined $len || $len < 200);
+		# TWO STATEMENTS, NOT ONE. This was `next if (not defined $len || $len < 200)`, which binds
+		# as `not (defined($len) || ($len < 200))` -- `not` sits BELOW `||` in precedence -- so it
+		# was ALWAYS FALSE and the 200 bp floor never fired. Every scrap of blastn HSP was summed
+		# into $aln, and $aln is what --minflankaln (default 1000) tests to choose SAME_SITE over
+		# the DIFFERENT_SITE / FLANK_ABSENT branches. The error is therefore ONE-DIRECTIONAL:
+		# spurious alignment can only push a side toward SAME_SITE, i.e. UNDER-call relocation.
+		# Measured on proto/mini with only this token corrected: 24 of 70 rows carried inflated
+		# flankAln, and one side flipped DIFFERENT_SITE -> SAME_SITE (919 vs 1034 against the 1000
+		# floor). Refine_boundary writes the same filter correctly: `next if ($len < 200);`.
+		next if (not defined $len);
+		next if ($len < 200);
 		$aln += $len;
 		$best = $pid if ($pid > $best);
 	}
