@@ -174,6 +174,11 @@ Optional:
                            diagonal before it is believed. one matching chunk is
                            a coincidence; paralogues supply plenty.
                            (default: --minanchor)
+--joinscan          INT    chunks to look ahead when testing whether an element
+                           continues past a contig break. The extent found is
+                           reported as hopContinuesBp -- how much element sits on a
+                           contig with no captain, which is evidence about how much
+                           the truncation cost. (default: 20 = 100 kb at --chunk 5000)
 --maxresumegap      INT    max bp the resumption scan may look ahead, on the SOURCE
                            and TARGET side alike. 100 kb crosses the median nested
                            block (98 kb) without letting the scan run to the end of
@@ -259,6 +264,7 @@ main: {
 		'resumeanchor=i',
 		'maxresumes=i',
 		'maxresumegap=i',
+		'joinscan=i',
 		'hop!',
 		'maxhopplaces=i',
 		'minhopconfirm=i',
@@ -803,7 +809,7 @@ sub Call_breakpoints {
 						$chunkSize, $maxJump, $contigLength, $opts->{'nSteps'}, $ambiguous,
 						$cand, $tGenome, $SEP, $opts->{'maxgapchunks'}, $opts->{'maxhopplaces'}, $opts->{'minhopconfirm'},
 						$opts->{'resume'}, $opts->{'resumeanchor'}, $opts->{'maxresumes'},
-						$opts->{'maxresumegap'});
+						$opts->{'maxresumegap'}, $opts->{'joinscan'});
 				}
 				my $run = $try{'L'}->{'nColinear'} + $try{'R'}->{'nColinear'};
 				if (not defined $bestRun or $run > $bestRun) {
@@ -1158,6 +1164,8 @@ sub Call_breakpoints {
 				unresolvedSide   => $unresolvedSide,
 				unresolvedReason => $unresolvedReason,
 				unresolvedSpanBp => $unresolvedSpan,
+				hopContinuesBpL  => ($res{'L'}->{'hopContinuesBp'} || 0),
+				hopContinuesBpR  => ($res{'R'}->{'hopContinuesBp'} || 0),
 				elementCall => $elementCall,
 				measuredL   => $measL,
 				measuredR   => $measR,
@@ -1195,7 +1203,7 @@ sub Walk_side {
 	# Walk chunks outward from the captain on one side and find where co-linearity with one
 	# target contig stops. Co-linear means: consecutive chunks land on that contig, in consistent
 	# order, in one orientation, with target gaps no larger than --maxjump.
-	my ($sideChunks, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $nSteps, $ambiguous, $capHit, $tGenome, $SEP, $maxGapChunks, $maxHopPlaces, $minHopConfirm, $doResume, $resumeAnchor, $maxResumes, $resumeGapLimit) = @_;
+	my ($sideChunks, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $nSteps, $ambiguous, $capHit, $tGenome, $SEP, $maxGapChunks, $maxHopPlaces, $minHopConfirm, $doResume, $resumeAnchor, $maxResumes, $resumeGapLimit, $joinScan) = @_;
 	$maxHopPlaces = 3 if (not defined $maxHopPlaces);
 	$minHopConfirm = 1 if (not defined $minHopConfirm);
 	$maxGapChunks = 0 if (not defined $maxGapChunks);
@@ -1203,9 +1211,10 @@ sub Walk_side {
 	$resumeAnchor = 2 if (not defined $resumeAnchor);   # published number untouched
 	$maxResumes = 3 if (not defined $maxResumes);
 	$resumeGapLimit = 100000 if (not defined $resumeGapLimit);
+	$joinScan = 20 if (not defined $joinScan || $joinScan < 2);
 	my %out = (nColinear => 0, colinearBeyond => 0, elsewhereBeyond => 0, absentBeyond => 0, hopContinues => 0, nHops => 0, contigs => [], hopRejectedAmbiguous => 0,
 	           nResumes => 0, resumeShiftBp => 0, maxResumeGapBp => 0,
-	           srcEdge => undef, tgtEdge => undef, stopReason => 'break');
+	           srcEdge => undef, tgtEdge => undef, stopReason => 'break', hopContinuesBp => 0);
 	return(\%out) if (not defined $sideChunks);
 
 	my @ks = sort {$a <=> $b} keys %{$sideChunks};
@@ -1465,9 +1474,21 @@ sub Walk_side {
 	if ($broke && defined $prevLo && defined $contigLength->{$tContig}) {
 		my $room = ($prevStrand eq '+') ? $contigLength->{$tContig} - $prevHi : $prevLo;
 		if ($room < 2 * $chunkSize) {
+			# HOW FAR THE ELEMENT CONTINUES IS EVIDENCE, NOT A YES/NO -- and this scan used to stop
+			# at $lastK + 4, so hopContinues SATURATED AT 4 and could never distinguish 20 kb of
+			# element past the break from 200 kb. Measured on the 829-genus corpus, that cap is
+			# exactly what the data showed: 2,741 rows carry an assembly-join continuation, mean 3.3
+			# chunks, MAX 4. The maximum was the detector's window, not the biology, and reading it
+			# as "only ~20 kb ever continues" is a conclusion the measurement cannot support.
+			#
+			# A walk stopped 200 kb short of an element's end is a far weaker call than one stopped
+			# 10 kb short, so the extent is reported rather than thresholded away. --joinscan bounds
+			# the look-ahead; the RUN of continuing chunks still has to be consecutive-ish, which is
+			# what $cont >= 2 already required.
 			my ($cont, $seen) = (0, 0);
+			my ($firstK, $lastContK) = (undef, undef);
 			foreach my $k (@ks) {
-				next if ($k <= $lastK || $k > $lastK + 4);
+				next if ($k <= $lastK || $k > $lastK + $joinScan);
 				my $chunkID = $sideChunks->{$k};
 				next if (not exists $hits->{$chunkID});
 				# SORTED, because this loop picks ONE contig and then lasts, and which one it picks
@@ -1481,7 +1502,11 @@ sub Walk_side {
 					my ($cg) = split/\Q$SEP\E/, $c;
 					next if ($cg ne $tGenome);
 					foreach my $h (@{$hits->{$chunkID}->{$c}}) {
-						$cont++ if ($h->[5] >= 0.5 * $chunkSize);   # a full-length continuation
+						if ($h->[5] >= 0.5 * $chunkSize) {          # a full-length continuation
+							$cont++;
+							$firstK = $k if (not defined $firstK);
+							$lastContK = $k;
+						}
 						last;
 					}
 					$seen = 1;
@@ -1491,6 +1516,11 @@ sub Walk_side {
 			if ($cont >= 2 && $out{'nHops'} == 0) {
 				$out{'stopReason'} = 'assembly_join';
 				$out{'hopContinues'} = $cont;
+				# SOURCE-side extent of the continuation: how much of the element demonstrably sits
+				# past the break, on a contig that carries no captain. This is the number that says
+				# whether the truncation cost a sliver or most of the element.
+				$out{'hopContinuesBp'} = (defined $firstK && defined $lastContK)
+				                       ? ($lastContK - $firstK + 1) * $chunkSize : 0;
 			}
 		}
 	}
@@ -2247,10 +2277,10 @@ sub Print_stats {
 	# was elementCall(28) reading sideCallR, and since those share a vocabulary (DIFFERENT_SITE /
 	# SAME_SITE / UNSCORABLE) it yields wrong values with no exception raised anywhere.
 	# Anything new goes AFTER idx 40. Never in the middle.
-	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\tflankAlnL\tflankAlnR\tnHopsL\tnHopsR\trefinedL\trefinedR\tcapAnchors\tintCov\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\tnResumes\tresumeShiftBp\tmaxResumeGapBp\tewBlockL\tewBlockR\ttier\tunresolvedSide\tunresolvedReason\tunresolvedSpanBp\n";
+	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\tflankAlnL\tflankAlnR\tnHopsL\tnHopsR\trefinedL\trefinedR\tcapAnchors\tintCov\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\tnResumes\tresumeShiftBp\tmaxResumeGapBp\tewBlockL\tewBlockR\ttier\tunresolvedSide\tunresolvedReason\tunresolvedSpanBp\thopContinuesBpL\thopContinuesBpR\n";
 	my %tally;
 	foreach my $c (@{$calls}) {
-		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'flankAlnL'}, $c->{'flankAlnR'}, $c->{'nHopsL'}, $c->{'nHopsR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'intCov'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}, $c->{'nResumes'}, $c->{'resumeShiftBp'}, $c->{'maxResumeGapBp'}, $c->{'ewBlockL'}, $c->{'ewBlockR'}, $c->{'tier'}, $c->{'unresolvedSide'}, $c->{'unresolvedReason'}, $c->{'unresolvedSpanBp'}), "\n";
+		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'flankAlnL'}, $c->{'flankAlnR'}, $c->{'nHopsL'}, $c->{'nHopsR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'intCov'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}, $c->{'nResumes'}, $c->{'resumeShiftBp'}, $c->{'maxResumeGapBp'}, $c->{'ewBlockL'}, $c->{'ewBlockR'}, $c->{'tier'}, $c->{'unresolvedSide'}, $c->{'unresolvedReason'}, $c->{'unresolvedSpanBp'}, $c->{'hopContinuesBpL'}, $c->{'hopContinuesBpR'}), "\n";
 		$tally{$c->{'elementCall'}}++;
 	}
 	close($OUT);
@@ -2553,6 +2583,9 @@ sub Opts_check {
 	# starbase) while refusing the runaway that made the acceptance test fail: unbounded, resumption
 	# fired 8x on a fixture that must not change, averaging -207 kb per jump.
 	$opts->{'maxresumegap'} = 100000 if (not defined $opts->{'maxresumegap'});
+	# 20 chunks = 100 kb at the default --chunk. The old hardcoded 4 made hopContinues saturate,
+	# so the corpus could not say whether a truncated element lost 20 kb or 200 kb.
+	$opts->{'joinscan'} = 20 if (not defined $opts->{'joinscan'});
 	$opts->{'maxgapbp'} = 30000 if (not defined $opts->{'maxgapbp'});
 	if (not defined $opts->{'maxgapchunks'}) {
 		$opts->{'maxgapchunks'} = int($opts->{'maxgapbp'} / $opts->{'chunk'});
