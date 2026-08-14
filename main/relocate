@@ -104,6 +104,21 @@ Optional:
                            (default: 50000)
 --growth            INT    factor the radius grows by each round.
                            (default: 4)
+--prefilter                run a round-0 scout that searches ONLY the captain chunks,
+                           and confine every later round to the target genomes that
+                           scout actually hit. Call_breakpoints will not emit a row
+                           for a target contig unless the captain's own chunk aligns
+                           to it, so a genome with no captain hit anywhere can
+                           contribute nothing and dropping it is lossless BY
+                           CONSTRUCTION -- it is a property of the code, not a claim
+                           about BLAST sensitivity. Costs nothing to run: the captain
+                           chunks it searches are removed from round 1.
+                           GENOME level only. Filtering CONTIGS inside a retained
+                           genome would be unsafe in a direction that is easy to
+                           miss -- later chunks feed nPlaces and rivals in the hop
+                           guards, which are REJECTION counters, so deleting contigs
+                           lowers them and can ADD calls.
+                           OFF by default, so no published number moves unasked.
 --nointcov                 skip the independent interior-coverage check. that check
                            re-aligns the called region with nucmer and requires the
                            target to actually CARRY the element, separating a
@@ -235,6 +250,7 @@ main: {
 		'refinewin=i',
 		'startradius=i',
 		'growth=i',
+		'prefilter!',
 		'maxgapchunks=i',
 		'minelsewhere=i',
 		'elsewherespan=i',
@@ -402,9 +418,73 @@ blastn                 $opts{blastopts}\n\n";
 	my $kMax  = $opts{'nSteps'};
 	my $kNow  = int($opts{'startradius'} / $opts{'chunk'});
 	$kNow = $kMax if ($kNow > $kMax);
-	my (%chunkAll, %hitAll, %ambAll, $calls);
+	my (%chunkAll, %hitAll, %ambAll);
+	# NO CALLS IS A RESULT, NOT A CRASH. $calls stays undef if the loop exits before
+	# Call_breakpoints ever runs -- reachable without the prefilter only when no captain has source
+	# sequence, but reachable with it whenever NO captain has a copy anywhere, which is a perfectly
+	# ordinary answer for a small or clonal input. An empty list makes the reporting path print
+	# "every captain absent" instead of dying in a deref.
+	my $calls = [];
 	my $open = undef;          # undef on round 1 = all captains
 	my $round = 0;
+
+	####################################################
+	#### ROUND 0 -- GENOME PREFILTER SCOUT (opt-in) ####
+	####################################################
+
+	# Call_breakpoints refuses a target contig unless the CAPTAIN's own chunk aligns to it -- that
+	# is the presence/PRESENCE precondition, and it is a structural gate, not a heuristic. So a
+	# target genome with no captain hit anywhere can contribute nothing to the output, and a captain
+	# with no captain hit in any other genome cannot produce a single row no matter how far it is
+	# tiled. Search the captain chunks first and let that answer bound the work.
+	#
+	# GENOME LEVEL, AND THE CONTIG VERSION WAS REJECTED. Dropping contigs inside a genome the walk
+	# still visits is unsafe in the direction nobody checks: later-round chunks feed nPlaces (hop
+	# GUARD 1) and rivals (GUARD 3), which are REJECTION counters, so deleting contigs LOWERS them
+	# and makes hops MORE permissive -- a contig filter can ADD calls as well as remove them.
+	# Filtering on contig SIZE is unsafe for a second reason: a small contig can carry the source
+	# flank, and that is the elsewhereBeyond evidence separating GOLD from PROVISIONAL.
+	# A whole-genome drop touches neither: every cross-contig loop in Walk_side and in the
+	# beyond-the-break accounting is already scoped to the genome being walked ($cg eq $tGenome).
+	#
+	# It is not extra work. The captain chunks are ~2% of round-1 query volume and they LEAVE round
+	# 1 once searched here, so the scout is paid for out of the round it replaces.
+	my ($retain, $capChunks);
+	if ($opts{'prefilter'}) {
+		$datestring = localtime();
+		print "[$datestring] round 0: prefilter scout, captain chunks only\n";
+		# kFrom = kTo = 0 tiles the captain chunk and nothing else
+		($capChunks) = Tile_chunks($capCoords, $assemblies, \%contigLength, $opts{'chunk'}, $maxElementLength, $opts{'separator'}, 0, 0, undef);
+		my ($h0, $amb0) = Blast_chunks($capChunks, $assemblies, \%opts, 0);
+		@chunkAll{keys %{$capChunks}} = values %{$capChunks};
+		foreach my $q (keys %{$h0}) { foreach my $c (keys %{$h0->{$q}}) { push @{$hitAll{$q}{$c}}, @{$h0->{$q}{$c}}; } }
+		@ambAll{keys %{$amb0}} = values %{$amb0};
+		my %keep;
+		foreach my $chunkID (keys %{$h0}) {
+			my ($captainID, $srcGenome) = @{$capChunks->{$chunkID}}[0,1];
+			foreach my $tContig (keys %{$h0->{$chunkID}}) {
+				my ($tGenome) = split/\Q$opts{'separator'}\E/, $tContig;
+				# the SAME rule Call_breakpoints applies, applied here as well: without
+				# --samegenome a captain whose only hits are elsewhere in its own genome has no
+				# comparable copy to walk against, so it is retired rather than tiled
+				next if ($tGenome eq $srcGenome && !$opts{'samegenome'});
+				$keep{$captainID}{$tGenome} = 1;
+			}
+		}
+		$retain = \%keep;
+		# a COPY of the key set, not \%keep itself: Tile_chunks only asks whether a captain is open,
+		# and %keep is handed to Blast_chunks where an `exists $retain->{$cap}{$g}` test can
+		# autovivify a captain key. Sharing one hashref would let a lookup silently re-open a
+		# captain the scout retired.
+		$open = { map { $_ => 1 } keys %keep };
+		my ($nRetained, $nGenomes) = (scalar keys %keep, 0);
+		$nGenomes += scalar keys %{$keep{$_}} foreach (keys %keep);
+		$datestring = localtime();
+		printf("[%s] round 0: %d of %d captains hit a comparable copy; %d (captain,genome) pairs retained, %.1f genomes per retained captain\n",
+		       $datestring, $nRetained, $nCap, $nGenomes, $nRetained ? $nGenomes / $nRetained : 0);
+		printf("           %d captains carry no copy anywhere and are not tiled further -- they could not have produced a row\n", $nCap - $nRetained);
+	}
+
 	while (1) {
 		$round++;
 		my $kFrom = ($round == 1) ? 0 : int($opts{'startradius'} * ($opts{'growth'} ** ($round - 2)) / $opts{'chunk'});
@@ -417,7 +497,17 @@ blastn                 $opts{blastopts}\n\n";
 		last if ($nNew == 0);
 		%{$_} = (%{$_}) for ();   # no-op to keep perlcritic quiet
 		@chunkAll{keys %{$new}} = values %{$new};
-		my ($h, $amb) = Blast_chunks($new, $assemblies, \%opts, $round);
+		# The round-0 scout already searched the captain chunks, and round 1 re-tiles them because
+		# it starts at kFrom == 0. Searching them twice would be the same blastn query run twice --
+		# so they leave the QUERY, never the chunk table: the walk needs both the chunk record and
+		# its hits, which round 0 supplied.
+		my $query = $new;
+		if (defined $capChunks && $round == 1) {
+			my %q = %{$new};
+			delete $q{$_} foreach (keys %{$capChunks});
+			$query = \%q;
+		}
+		my ($h, $amb) = Blast_chunks($query, $assemblies, \%opts, $round, $retain);
 		foreach my $q (keys %{$h}) { foreach my $c (keys %{$h->{$q}}) { push @{$hitAll{$q}{$c}}, @{$h->{$q}{$c}}; } }
 		@ambAll{keys %{$amb}} = values %{$amb};
 		$opts{'nSteps'} = $kNow;
@@ -558,7 +648,7 @@ sub Tile_chunks {
 }
 
 sub Blast_chunks {
-	my ($chunks, $assemblies, $opts, $round) = @_;
+	my ($chunks, $assemblies, $opts, $round, $retain) = @_;
 	$round = 1 if (not defined $round);
 	# A chunk that is mostly N is an assembly GAP in the source, and a gap is indistinguishable
 	# from a synteny break if it is simply searched and found to have no hits. Left unhandled it
@@ -567,6 +657,7 @@ sub Blast_chunks {
 	my %ambiguous;
 	my $queryFile = "$opts->{'outdir'}/$opts->{'prefix'}.r${round}.chunks.fna";
 	my ($QRY) = Open_FH($queryFile);
+	my ($nQuery, $queryBp) = (0, 0);
 	foreach my $chunkID (nsort keys %{$chunks}) {
 		my (undef, $genomeID, $contigID, $begin, $end) = @{$chunks->{$chunkID}};
 		my $seq = substr($assemblies->{$genomeID}->{$contigID}, $begin - 1, $end - $begin + 1);
@@ -576,10 +667,27 @@ sub Blast_chunks {
 			next;
 		}
 		print $QRY ">$chunkID\n$seq\n";
+		$nQuery++;
+		$queryBp += length($seq);
 	}
 	close($QRY);
 	my $nAmb = scalar keys %ambiguous;
 	print "  $nAmb chunks skipped as assembly gaps (>50% N); they are treated as missing data, not as synteny breaks\n" if ($nAmb > 0);
+
+	# QUERY VOLUME, REPORTED PER ROUND so the cost of a run is readable off its own log rather than
+	# reconstructed afterward -- and so the --prefilter saving is a measured number instead of an
+	# argument. Query bp is a PROXY: it is what this process controls, not wall-clock, which also
+	# depends on database size, task, thread count and how many HSPs the search finds.
+	printf("  round %d: %d queries, %.2f Mb of query sequence\n", $round, $nQuery, $queryBp / 1e6);
+
+	# NOTHING TO SEARCH IS NOT A FAILED SEARCH. blastn on an empty query file aborts the run, which
+	# is right when the caller expected queries and wrong when the caller legitimately has none:
+	# with --prefilter, round 1 can find every one of its chunks already searched by the scout.
+	# (It was reachable before the prefilter too, when every chunk in a round was an assembly gap.)
+	if ($nQuery == 0) {
+		print "  round $round: nothing to search\n";
+		return({}, \%ambiguous);
+	}
 
 	my $hitFile = "$opts->{'outdir'}/$opts->{'prefix'}.r${round}.chunks.blastn";
 	my $cmd = "blastn -query $queryFile -db $opts->{'database'} -num_threads $opts->{'threads'} -outfmt '6 qseqid sseqid pident length qstart qend sstart send evalue bitscore' $opts->{'blastopts'} -perc_identity $opts->{'pid'} > $hitFile";
@@ -606,6 +714,23 @@ sub Blast_chunks {
 		next if ($length < $opts->{'hsp'});
 		my ($capContig) = $chunks->{$qseqid}->[2];
 		next if ($sseqid eq $capContig); # self contig; the source copy is not evidence of relocation
+		# GENOME PREFILTER (--prefilter; $retain is undef and this is dead code when it is off).
+		#
+		# The search itself is ONE batched blastn against ONE database, so "search only the
+		# retained genomes" cannot be expressed as a per-query subject restriction -- blastn has no
+		# such thing. It is realised here instead, at the point where an HSP would enter the walk's
+		# view. That is a memory and bookkeeping saving, NOT a BLAST-time saving; the BLAST-time
+		# saving comes from the captains the scout retired, whose chunks are never tiled at all.
+		#
+		# Lossless by construction: a genome with no captain-level hit fails the presence/PRESENCE
+		# precondition on every one of its contigs, so the walk can never read these HSPs. It is
+		# specifically NOT a contig filter -- inside a retained genome every contig is kept, so the
+		# hop guards' nPlaces and rivals counters see exactly what they saw before.
+		if (defined $retain) {
+			my ($capID) = $chunks->{$qseqid}->[0];
+			my ($tGenome) = split/\Q$opts->{'separator'}\E/, $sseqid;
+			next if (not exists $retain->{$capID}->{$tGenome});
+		}
 		my $sStrand = ($sstart <= $send) ? '+' : '-';
 		my ($sLo, $sHi) = ($sstart <= $send) ? ($sstart, $send) : ($send, $sstart);
 		push @{$best{$qseqid}{$sseqid}}, [$sLo, $sHi, $sStrand, $pident, $bitscore, $length, $qstart, $qend];
@@ -2385,6 +2510,10 @@ sub Opts_check {
 	$opts->{'refinewin'} = 15000 if (not defined $opts->{'refinewin'});
 	$opts->{'startradius'} = 50000 if (not defined $opts->{'startradius'});
 	$opts->{'growth'} = 4 if (not defined $opts->{'growth'});
+	# OPT-IN, default OFF -- the same discipline as --resume. The prefilter is lossless by
+	# construction rather than by tuning, but "lossless" is a claim about this code, and a default
+	# that quietly changes what a run searches is not something a reader can audit after the fact.
+	$opts->{'prefilter'} = 0 if (not defined $opts->{'prefilter'});
 	# 30 kb of internal difference crossed, DERIVED from bp so --chunk does not move it. Set from the
 	# synthetic cargo case, where 2 chunks left a real relocation called SAME_SITE and 6 recovered
 	# the boundary to 1 bp. NOTE this is the one default taken from synthetic rather than real data:
