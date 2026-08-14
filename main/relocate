@@ -880,7 +880,12 @@ sub Call_breakpoints {
 					# the element continues on the next contig of this genome: the walk was cut off
 					# by the assembly, so this edge is a LOWER BOUND, not a boundary
 					$sideCall{$side} = 'UNSCORABLE';
-					push @warn, sprintf("%s:truncated_by_assembly_join(%d_chunks_continue)", $side, $r->{'hopContinues'});
+					# Say how much continued and ACROSS HOW MANY CONTIGS. One contig is the case
+					# this branch was written for -- an element split by an assembler. Several is a
+					# repeat family or a shredded assembly, which is a different statement about the
+					# genome even though both end as UNSCORABLE.
+					push @warn, sprintf("%s:truncated_by_assembly_join(%d_chunks_continue,%dbp,%d_contigs)",
+						$side, $r->{'hopContinues'}, ($r->{'hopContinuesBp'} || 0), ($r->{'hopContigs'} || 1));
 				} elsif ($r->{'stopReason'} eq 'tiling_limit') {
 					$sideCall{$side} = 'CO_LINEAR';
 					push @warn, "${side}:tiling_limit";
@@ -1166,6 +1171,8 @@ sub Call_breakpoints {
 				unresolvedSpanBp => $unresolvedSpan,
 				hopContinuesBpL  => ($res{'L'}->{'hopContinuesBp'} || 0),
 				hopContinuesBpR  => ($res{'R'}->{'hopContinuesBp'} || 0),
+				hopContigsL      => ($res{'L'}->{'hopContigs'} || 0),
+				hopContigsR      => ($res{'R'}->{'hopContigs'} || 0),
 				elementCall => $elementCall,
 				measuredL   => $measL,
 				measuredR   => $measR,
@@ -1487,6 +1494,13 @@ sub Walk_side {
 			# what $cont >= 2 already required.
 			my ($cont, $seen) = (0, 0);
 			my ($firstK, $lastContK) = (undef, undef);
+			# WHICH contigs the continuation lands on, not just how many chunks continue. Each chunk
+			# below picks the first candidate contig in sort order independently, so nothing forces
+			# the continuing chunks onto the SAME contig -- four chunks scattered across four
+			# contigs scored identically to four marching along one. Those are different things: an
+			# element split by an assembler continues on ONE contig, while a spread across several
+			# is a repeat family or a shredded assembly. hopContigs reports which you got.
+			my %contContigs;
 			foreach my $k (@ks) {
 				next if ($k <= $lastK || $k > $lastK + $joinScan);
 				my $chunkID = $sideChunks->{$k};
@@ -1504,6 +1518,7 @@ sub Walk_side {
 					foreach my $h (@{$hits->{$chunkID}->{$c}}) {
 						if ($h->[5] >= 0.5 * $chunkSize) {          # a full-length continuation
 							$cont++;
+							$contContigs{$c} = 1;
 							$firstK = $k if (not defined $firstK);
 							$lastContK = $k;
 						}
@@ -1521,6 +1536,11 @@ sub Walk_side {
 				# whether the truncation cost a sliver or most of the element.
 				$out{'hopContinuesBp'} = (defined $firstK && defined $lastContK)
 				                       ? ($lastContK - $firstK + 1) * $chunkSize : 0;
+				$out{'hopContigs'} = scalar keys %contContigs;
+				# A continuation spread over several contigs is NOT the clean "element continues on
+				# the next contig" case the assembly_join branch was written for. Both still become
+				# UNSCORABLE, so no call changes -- but the row now says which, because a reader
+				# treating a 4-contig spread as a split element would be wrong about the genome.
 			}
 		}
 	}
@@ -2277,10 +2297,10 @@ sub Print_stats {
 	# was elementCall(28) reading sideCallR, and since those share a vocabulary (DIFFERENT_SITE /
 	# SAME_SITE / UNSCORABLE) it yields wrong values with no exception raised anywhere.
 	# Anything new goes AFTER idx 40. Never in the middle.
-	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\tflankAlnL\tflankAlnR\tnHopsL\tnHopsR\trefinedL\trefinedR\tcapAnchors\tintCov\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\tnResumes\tresumeShiftBp\tmaxResumeGapBp\tewBlockL\tewBlockR\ttier\tunresolvedSide\tunresolvedReason\tunresolvedSpanBp\thopContinuesBpL\thopContinuesBpR\n";
+	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\tflankAlnL\tflankAlnR\tnHopsL\tnHopsR\trefinedL\trefinedR\tcapAnchors\tintCov\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\tnResumes\tresumeShiftBp\tmaxResumeGapBp\tewBlockL\tewBlockR\ttier\tunresolvedSide\tunresolvedReason\tunresolvedSpanBp\thopContinuesBpL\thopContinuesBpR\thopContigsL\thopContigsR\n";
 	my %tally;
 	foreach my $c (@{$calls}) {
-		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'flankAlnL'}, $c->{'flankAlnR'}, $c->{'nHopsL'}, $c->{'nHopsR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'intCov'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}, $c->{'nResumes'}, $c->{'resumeShiftBp'}, $c->{'maxResumeGapBp'}, $c->{'ewBlockL'}, $c->{'ewBlockR'}, $c->{'tier'}, $c->{'unresolvedSide'}, $c->{'unresolvedReason'}, $c->{'unresolvedSpanBp'}, $c->{'hopContinuesBpL'}, $c->{'hopContinuesBpR'}), "\n";
+		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'flankAlnL'}, $c->{'flankAlnR'}, $c->{'nHopsL'}, $c->{'nHopsR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'intCov'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}, $c->{'nResumes'}, $c->{'resumeShiftBp'}, $c->{'maxResumeGapBp'}, $c->{'ewBlockL'}, $c->{'ewBlockR'}, $c->{'tier'}, $c->{'unresolvedSide'}, $c->{'unresolvedReason'}, $c->{'unresolvedSpanBp'}, $c->{'hopContinuesBpL'}, $c->{'hopContinuesBpR'}, $c->{'hopContigsL'}, $c->{'hopContigsR'}), "\n";
 		$tally{$c->{'elementCall'}}++;
 	}
 	close($OUT);
