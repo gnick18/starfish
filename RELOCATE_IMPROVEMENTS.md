@@ -18,6 +18,32 @@ relocate today: ~536 bp captain-side (median agreement with insert) and a **7,22
 that *saturates* — per the `maxjump` comment in `main/relocate`, 30/60/120 kb windows give the same
 answer, "a floor in the data rather than a fitted value".
 
+> **CORRECTION 2026-08-14 — the 536 bp figure does not survive its own sample.** It came from
+> **n = 33** pairs. A paired control set built by joining every `insert` locus to every
+> boundary-claiming relocate row on captainID and requiring the same contig gives **429 elements**,
+> of which **277 are DIFFERENT_SITE** (the gold arm). On those 277:
+>
+> | edge | median disagreement | within 800 bp |
+> |---|---|---|
+> | captain-side | **7,432 bp** | 94 / 277 |
+> | distal | **3,196 bp** | 118 / 277 |
+>
+> So the captain-side edge is **worse** than the distal one — the opposite of the relationship this
+> document is built around — and neither is near 536 bp. Stratifying matters: `DIFFERENT_SITE_WEAK`
+> runs 17,651 / 2,699 and `ONE_SIDED` runs 551,553 / 729,548, the last of which is not an accuracy
+> figure at all because ONE_SIDED never established a second edge. Pooling the classes produces a
+> meaningless number; the earlier figure did not state its class.
+>
+> **The more useful statement of the gap is not a median at all.** Of the 277 gold pairs:
+> **0% are disjoint** — relocate lands on the right locus every single time — while **57% overlap by
+> less than half** (mean Jaccard 0.490). This is an EXTENT problem, not a placement problem, which
+> points the remedy at where the walk terminates rather than at the search.
+>
+> Caveat on the control itself: it inherits `insert`'s 15 kb floor, so its median element is 92.8 kb.
+> Percentage errors against a 92.8 kb element flatter relocate relative to a typical ~20 kb one, and
+> the set is structurally silent on the sub-15 kb class — 29% of the corpus, which only relocate sees.
+> Control set: `~/relocate_bench/insert_relocate_control.tsv`.
+
 ---
 
 ## 0. PREREQUISITE: decouple tolerance from chunk size
