@@ -6,6 +6,68 @@ why, with the measurement behind each. Nothing here is implemented except where 
 The goal, from Grant: **make relocate trustworthy and close to `insert` in boundary accuracy for
 genuinely moving elements** — not merely wider in coverage.
 
+---
+
+## 0. THE GOVERNING RULE: REPORT THE STRENGTH, DO NOT LAUNDER IT
+
+Grant, 2026-08-14: *"as long as we report strength or lack thereof in our html and tables and
+whatnot … it is fine. this tool cant be perfect if data isnt."*
+
+This settles a class of design arguments that would otherwise run forever. relocate is reading draft
+assemblies of real genomes; several of its failure modes are **not separable in principle**, only
+reportable. Chasing a call that is right in every case means either refusing to call anything or
+hiding the ambiguity inside a threshold. The rule is the opposite: **make the call, and ship the
+evidence that lets a reader discount it.**
+
+The worked example that forced the rule. A co-located block of chunks elsewhere in the target is the
+evidence for `DIFFERENT_SITE`. An element straddling an **assembly join** produces a contiguous run
+of chunks on one other contig of that genome — *the tightest, lowest-multiplicity block the
+statistic can produce*, and a pure artifact of where the assembler broke. Measured: 2,822 of 2,831
+`truncated_by_assembly_join` sides carry ≥3 elsewhere-chunks (mean 36.35, none with zero). No
+density statistic can tell that from a real relocation, because at the level of the statistic they
+are the same shape. So the `assembly_join` guard stays, AND the outputs say when it fired.
+
+### What "report the strength" means concretely
+
+Every artifact — `.stats`, `captains.tsv`, `captains.json`, the HTML — carries the evidence a call
+rests on, not just the call:
+
+| field | what it tells the reader |
+|---|---|
+| `tier` | GOLD / PROVISIONAL / REPORT_ONLY / NEGATIVE / NOT_A_CALL |
+| `ewBlockL/R` | how many chunks agreed on ONE place elsewhere (the positive evidence) |
+| `elsewhereL/R` | raw count; **divergence from `ewBlock` is the signature of scatter** |
+| chunk multiplicity | how many places those chunks hit — high means repeat, not locus |
+| `hopRejectedAmbiguous` | how often a contig hop was refused as ambiguous |
+| `stopReason` per side | break / contig_edge / assembly_gap / assembly_join / tiling_limit |
+| `unresolvedSide` + `unresolvedReason` | which edge is open and why |
+| `flankAlnL/R` + margin | whether the flank test could run at all |
+| `measuredL/R` | whether each edge was measured or inferred |
+
+Three of these are **not currently emitted anywhere** and must be added — they are computed and then
+discarded, which is the worst case, because the tool knows the answer and does not say it:
+
+- `hopRejectedAmbiguous` — incremented in the rivals guard, referenced nowhere else in the file. Its
+  firing rate is presently unmeasurable from any output.
+- per-side `stopReason` — survives only as free text inside `warnings`.
+- chunk multiplicity — discarded by the projection that feeds `Elsewhere_block`.
+
+### Consequences for the HTML
+
+`fill means measured`, and nothing else. A lane is filled only when `measuredL && measuredR`;
+UNSCORABLE draws achromatic and unfilled; an open edge (CO_LINEAR / ONE_SIDED) gets a fading chevron
+with **no terminal tick**, so an unmeasured edge is structurally incapable of looking like a
+boundary. Colour is never the sole carrier — the palette in `aux/relocate-gne-plot.py` has two slots
+that WARN on contrast, so every lane is labelled in text as well.
+
+### What this rule does NOT license
+
+It is not permission to ship a call whose evidence was never gathered. "Report the weakness" applies
+to ambiguity that is **real in the data**; it does not cover a test that silently did not run. That
+distinction is why `FLANK_UNTESTABLE` exists as its own state rather than being folded into
+`FLANK_ABSENT`: absence of a measurement and a measured absence are different claims, and only the
+second is evidence.
+
 The bar, measured from the starfish NAR benchmark (Supplementary Table S1, 42 manually curated
 elements, extracted to `Integration/starbase_bench/starfish_TableS1_benchmark.tsv`):
 
