@@ -80,6 +80,9 @@ Required, with defaults:
 --minflank          INT    bp of co-linear sequence required BEYOND a breakpoint
                            to call a site SAME_SITE rather than DIFFERENT_SITE.
                            (default: 10000)
+--minblockfrac      FLOAT  fraction of the flank's elsewhere-chunks that must lie in ONE
+                           block; below it the flank is SCATTERED, i.e. repetitive, and the
+                           side becomes non-evidence [0.5; 0 disables]
 --maxelsewhere      INT    ceiling on the same count: above this the flank is REPETITIVE and
                            locates nothing, so the side becomes non-evidence rather than
                            positive evidence of relocation [50; 0 disables]
@@ -270,6 +273,7 @@ main: {
 		'maxgapchunks=i',
 		'minelsewhere=i',
 		'maxelsewhere=i',
+		'minblockfrac=f',
 		'elsewherespan=i',
 		'maxgapbp=i',
 		'resume!',
@@ -315,6 +319,7 @@ main: {
 --minflank             $opts{'minflank'}
 --minelsewhere         $opts{'minelsewhere'}
 --maxelsewhere         $opts{'maxelsewhere'}
+--minblockfrac         $opts{'minblockfrac'}
 --maxgapbp             $opts{'maxgapbp'} (= $opts{'maxgapchunks'} chunks of $opts{'chunk'} bp)
 blastn                 $opts{blastopts}\n\n";
 
@@ -1050,6 +1055,37 @@ sub Call_breakpoints {
 						# homologous but not co-linear: the locus is shared and the flank has drifted
 						$sideCall{$side} = 'SAME_SITE';
 						push @warn, sprintf("%s:flank_diverged_not_different(%dbp_at_%.0f%%)", $side, $aln, $pid);
+					} elsif ($opts->{'minblockfrac'} > 0 && $r->{'elsewhereBeyond'} > 0
+					      && ($ewBlock{$side} / $r->{'elsewhereBeyond'}) < $opts->{'minblockfrac'}) {
+						# THE FEATURE IS CONCENTRATION, NOT COUNT -- and finding that out cost a
+						# mis-calibrated default, recorded here so the next threshold is not swept
+						# on the wrong column. --maxelsewhere below was tuned against `elsewhere`
+						# (stats cols 16/17) while the gate it guards compares `ewBlock` (cols
+						# 36/37). Those are different quantities: `elsewhere` counts every chunk of
+						# the flank found away from the element, `ewBlock` counts only the chunks
+						# found TOGETHER in one block. Swept on the right column the separation
+						# nearly vanishes -- gold median 23 against non-Pezizomycotina 39 -- where on
+						# `elsewhere` it looked decisive at 29 against 111.
+						#
+						# The RATIO is what actually separates them, and it has a mechanism rather
+						# than a cut point. A genuinely displaced flank is somewhere ELSE: found once,
+						# in one block, so block/elsewhere approaches 1. A repeat is found in many
+						# places, none of them the flank's home, so the ratio collapses.
+						#
+						#                  median block/elsewhere   p10     p90
+						#   gold                   0.932           0.500   1.000
+						#   non-Pezizomycotina     0.393           0.205   1.000
+						#
+						# FLOOR sweep, call-level -- gold kept / non-Pezizomycotina kept:
+						#   0.0 100.0%/100.0%   0.3  93.9%/70.0%   0.4  90.9%/36.7%
+						#   0.5  87.9%/ 23.3%   0.6  78.8%/23.3%   0.8  66.7%/16.7%
+						# 0.5 removes 77% of the control's positives for 12% of gold, against 53%
+						# for 3% from the count ceiling. Both are kept: they fail differently, and a
+						# flank scattered over 39 blocks is a repeat whether or not it clears a count.
+						$sideCall{$side} = 'FLANK_REPETITIVE';
+						push @warn, sprintf("%s:flank_scattered(%d_of_%d_blocks=%.2f)",
+						                    $side, $ewBlock{$side}, $r->{'elsewhereBeyond'},
+						                    $ewBlock{$side} / $r->{'elsewhereBeyond'});
 					} elsif ($opts->{'maxelsewhere'} && $ewBlock{$side} > $opts->{'maxelsewhere'}) {
 						# THE FLANK IS EVERYWHERE, SO IT LOCATES NOTHING. The gate below reads "found
 						# elsewhere in the target" as positive evidence of relocation and treats MORE
@@ -2927,6 +2963,10 @@ sub Opts_check {
 	# Default 50 from the sweep in the FLANK_REPETITIVE branch: keeps 32 of 33 gold calls (97.0%)
 	# and removes 22 of 30 non-Pezizomycotina control positives (73%). Set 0 to disable.
 	$opts->{'maxelsewhere'} = 50 if (not defined $opts->{'maxelsewhere'});
+	# Fraction of the flank's elsewhere-chunks that lie in ONE block. Below this the flank is
+	# scattered = repetitive. 0.5 keeps 87.9% of gold and 23.3% of the non-Pezizomycotina
+	# control. Set 0 to disable.
+	$opts->{'minblockfrac'} = 0.5 if (not defined $opts->{'minblockfrac'});
 	$opts->{'elsewherespan'} = 0 if (not defined $opts->{'elsewherespan'});   # 0 = use --length max
 	# MATCHES `insert`: dc-megablast, always sensitive, filter afterward with --pid.
 	#
