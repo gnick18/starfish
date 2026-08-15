@@ -320,6 +320,7 @@ def read_gff(path):
                 g[f[1]].append((b, e, f[4], "%s|%s" % (f[6] or f[1], f[5])))
         for k in g:
             g[k].sort()
+        g["__source__"] = "machinery"
         return g
 
     with open(path) as fh:
@@ -346,6 +347,8 @@ def read_gff(path):
 
 
 def genes_in(gff, ctg, beg, end):
+    if ctg == "__source__":
+        return []
     return [x for x in gff.get(ctg, []) if x[1] > beg and x[0] < end]
 
 
@@ -808,6 +811,13 @@ def panel_anatomy(rows, viz, gff=None, busco=None, groups=None, gkind=None):
           'mere co-occurrence. Two loci can share every gene and share no synteny, which is exactly '
           'the rearrangement case worth seeing, so order is checked rather than assumed. '
           'Homology criterion here: <b>%s</b>.</p>' % html.escape(gkind or "unspecified"))
+    if gff.get("__source__") == "machinery":
+        A('<p class="note warn">&#9888; <b>These tracks show TRACKED MACHINERY GENES ONLY.</b> '
+          '<code>master_starfish.tsv</code> carries the six machinery idtags and nothing else, so '
+          'cargo and host genes are absent by construction. <b>A locus drawn with two arrows has '
+          'two MACHINERY genes, not two genes</b> &mdash; a sparse track here is a statement about '
+          'this annotation, not about the locus. Supply a full GFF3 to <code>--gff</code> instead '
+          'if you want every gene.</p>')
     if not gff:
         A('<p class="note"><b>No gene models supplied</b> (<code>--gff</code>), so loci are drawn '
           'as spans without their genes. relocate emits boundaries, never genes &mdash; gene '
