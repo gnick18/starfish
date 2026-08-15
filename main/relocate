@@ -1045,6 +1045,30 @@ sub Call_breakpoints {
 						# allowed to prop up a boundary call the way FLANK_ABSENT did.
 						$sideCall{$side} = 'FLANK_UNTESTABLE';
 						push @warn, sprintf("%s:flank_window_truncated(%dbp_of_%dbp)", $side, $margin, $opts->{'flankwin'});
+					} elsif ($r->{'stopReason'} eq 'assembly_gap' || $r->{'stopReason'} eq 'contig_edge'
+					      || $r->{'stopReason'} eq 'assembly_join') {
+						# THE WALK DOES NOT KNOW WHERE THE ELEMENT ENDS HERE, so "the flank is not
+						# adjacent to the end" is not a measurement. Calling FLANK_ABSENT after the
+						# walk was cut off asserts a negative about a position the assembly hid.
+						#
+						# This branch exists because the stopReason chain above ALREADY set
+						# UNSCORABLE for these three, and the `if (0) { } elsif ...` chain that
+						# follows it is a SEPARATE statement, not a continuation -- so it silently
+						# overwrote that verdict. The `if (0)` is a vestige of the guard that used
+						# to prevent exactly this.
+						#
+						# MEASURED, on a genome compared against a byte-identical copy of ITSELF
+						# (fixtures/goldmini/selftest, and the cocsat1/bipsor2 teleomorph-anamorph
+						# pair): 4 sides called FLANK_ABSENT with flankPid 100.000 over a 429bp
+						# alignment carrying L:assembly_gap. The flank is present and identical; the
+						# alignment merely stopped at the gap. Those produced 4 ONE_SIDED calls
+						# between a genome and itself, which cannot be biology.
+						# Corpus-wide: 20% of FLANK_ABSENT sides in the gold bundle have
+						# flankPid >= 99%, against 0% in the more diverged Paracoccidioides set --
+						# so this fires where genomes are near-identical, which is exactly where
+						# there is no divergence signal to justify a movement call.
+						$sideCall{$side} = 'FLANK_UNTESTABLE';
+						push @warn, sprintf("%s:flank_absent_unsound_after_%s", $side, $r->{'stopReason'});
 					} else {
 						$sideCall{$side} = 'FLANK_ABSENT';
 						push @warn, "${side}:flank_absent_from_target";
