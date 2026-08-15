@@ -21,7 +21,7 @@ rm -f "$DB"
 # 1. the machinery element set + the incumbent assignment
 python3 "$AUX" build --db "$DB" \
   --nodes "$I/machinery_nodes.txt" --elements "$I/machinery_elements.tsv" \
-  --ome2species "$I/ome2species.tsv" --coherence "$I/hap_coherence_k510.tsv" \
+  --ome2species "$I/ome2species_master.tsv" --coherence "$I/hap_coherence_k510.tsv" \
   --assignment k510_j005_i15 --element-set machinery_jul23 \
   --boundary-method machinery_extent --snapshot-date 2026-07-23 \
   --k 510 --threshold 0.05 --inflation 1.5 --measure jaccard \
@@ -30,7 +30,7 @@ python3 "$AUX" build --db "$DB" \
 # 2. the boundary-evidenced element set + its captain-keyed evidence
 python3 "$AUX" load-boundary --db "$DB" \
   --boundary-elements "$I/results_2026-08-12/boundary_elements.tsv" \
-  --ome2species "$I/ome2species.tsv" --element-set boundary_aug12 \
+  --ome2species "$I/ome2species_master.tsv" --element-set boundary_aug12 \
   --snapshot-date 2026-08-12 --set-notes "relocate/insert boundary evidence"
 
 # 3. captain -> haplotype, by COORDINATE OVERLAP across the two sets (never an id join:
