@@ -1,0 +1,38 @@
+starbase_ome	starbase_acc	starbase_source	matched_by	our_ome	our_genus	our_species	our_strain	code_agrees
+aspasp11	GCA_019775315.1	ncbi	assembly_acc	aspung4	Aspergillus	unguis	JS3R5	NO
+aspawa1	SAMD00056021	ncbi	biosample	aspawa1	Aspergillus	awamori		yes
+aspche2	GCA_016861735.1	ncbi	assembly_acc	aspche1	Aspergillus	chevalieri		NO
+aspcri1	Aspcri1	jgi	assembly_acc	aspcri1	Aspergillus	cristatus	GZAAS201005	yes
+aspfis5	GCA_014250575.1	ncbi	assembly_acc	aspfis21	Aspergillus	fischeri	NRRL4585	NO
+aspfum13	GCA_012656295.1	ncbi	assembly_acc	aspfum6	Aspergillus	fumigatiaffinis		NO
+aspfum19	GCA_020500845.1	ncbi	assembly_acc	aspfum46	Aspergillus	fumigatus		NO
+asplen4	GCA_010724575.1	ncbi	assembly_acc	asplen10	Aspergillus	lentulus		NO
+aspluc12	GCA_016861625.1	ncbi	assembly_acc	aspluc6	Aspergillus	luchuensis		NO
+aspmel1	GCA_016097325.1	ncbi	assembly_acc	aspmel2	Aspergillus	melleus		NO
+aspnig10	GCA_001741905.1	ncbi	assembly_acc	aspnig50	Aspergillus	niger	H9151	NO
+aspnig13	GCA_011316255.1	ncbi	assembly_acc	aspluc8	Aspergillus	luchuensis	RAF106	NO
+aspnov4	GCA_009176405.1	ncbi	assembly_acc	aspnov5	Aspergillus	novoparasiticus	CBS126849	NO
+aspoch5	GCA_004849945.1	ncbi	assembly_acc	aspoch6	Aspergillus	ochraceus	fc1	NO
+asppuu1	GCA_016861865.1	ncbi	assembly_acc	asppuu1	Aspergillus	puulaauensis		yes
+aspsoj1	GCA_000226655.2	ncbi	assembly_acc	aspsoj1	Aspergillus	sojae	NBRC4239	yes
+aspsyd1	Aspsy1	jgi	assembly_acc	aspsyd1	Aspergillus	sydowii	CBS59365v10	yes
+bipsor1	SAMN02981285	ncbi	biosample	bipsor2	Bipolaris	sorokiniana	ND90Pr	NO
+bipsor1	SAMN02981285	ncbi	biosample	cocsat1	Cochliobolus	sativus	ND90Prv10	NO
+chaglo1	Chagl1	jgi	assembly_acc	chaglo1	Chaetomium	tenue	MPISDFRAT0079v10	yes
+cocimm1	Cocim1	jgi	assembly_acc	cocimm6	Coccidioides	immitis	RS	NO
+colaen1	SAMN09531619	ncbi	biosample	colaen1	Colletotrichum	aenigma		yes
+colfru6	SAMN09531622	ncbi	biosample	colfru6	Colletotrichum	fructicola		yes
+colfru7	SAMN09531624	ncbi	biosample	colfru7	Colletotrichum	fructicola		yes
+fuscul2	GCA_003033665.1	ncbi	assembly_acc	fuscul3	Fusarium	culmorum		NO
+fuscul4	GCA_016952355.1	ncbi	assembly_acc	fuscul2	Fusarium	culmorum		NO
+fusman1	Fusma1	jgi	assembly_acc	fusman1	Fusarium	mangiferae	MRC7560	yes
+fusoxy21	Fusoxvas1	jgi	assembly_acc	fusoxy13	Fusarium	oxysporum	fspvasinfectum25433Cotton	NO
+fusoxy22	Fusox32931	jgi	assembly_acc	fusoxy12	Fusarium	oxysporum	NRRL32931	NO
+fusoxy29	Fusoxy1	jgi	assembly_acc	fusoxy70	Fusarium	oxysporum	MPISDFRAT0094	NO
+fuspro3	GCA_003290285.1	ncbi	assembly_acc	fuspro9	Fusarium	proliferatum		NO
+hiscap1	Hisca1	jgi	assembly_acc	hiscap8	Histoplasma	capsulatum	NAm1	NO
+macpha1	GCA_020744275.1	jgi	assembly_acc	macpha6	Macrophomina	phaseolina	MPISDFRAT0080	NO
+metbru1	Metbr1	jgi	assembly_acc	metbru1	Metarhizium	brunneum	ARSEF3297	yes
+penchr1	PenchWisc1_1	jgi	assembly_acc	penchr2	Penicillium	chrysogenum	Wisconsin541255	NO
+talcel1	GCA_000829775.1	ncbi	assembly_acc	talpin3	Talaromyces	pinophilus		NO
+verdah3	Verdah1	jgi	assembly_acc	verdah1	Verticillium	dahliae	MPICAGEAT0001v10	NO

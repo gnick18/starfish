@@ -1,0 +1,12 @@
+
+# goldmini fixture genomes (237MB) -- rebuild with fixtures/build_goldmini.sh
+fixtures/goldmini/genomes/
+fixtures/goldmini/minidb.*
+fixtures/goldmini/out/
+fixtures/goldmini/assembly.local.tsv
+fixtures/goldmini/*.log
+fixtures/goldmini/DONE.txt
+
+# Sort::Naturally vendored locally for laptop runs; the container already provides it.
+# See fixtures/goldmini/README.md. Not committed -- third-party CPAN code with its own licence.
+lib/Sort/
