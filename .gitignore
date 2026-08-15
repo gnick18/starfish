@@ -10,3 +10,11 @@ fixtures/goldmini/DONE.txt
 # Sort::Naturally vendored locally for laptop runs; the container already provides it.
 # See fixtures/goldmini/README.md. Not committed -- third-party CPAN code with its own licence.
 lib/Sort/
+fixtures/gapmini/*.fna
+fixtures/gapmini/gapdb.*
+fixtures/gapmini/out_*/
+fixtures/gapmini/*.log
+fixtures/gapmini/k_*.txt
+fixtures/gapmini/DONE.txt
+fixtures/gapmini/ab.out
+fixtures/goldmini/selftest/
