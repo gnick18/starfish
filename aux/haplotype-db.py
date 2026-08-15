@@ -145,17 +145,28 @@ CREATE TABLE IF NOT EXISTS element_attachment (
   n_pairs           INTEGER,
   PRIMARY KEY (assignment_id, element_id)
 );
--- Evidence is per ELEMENT, never per haplotype: it is an observation about a LOCUS and survives a
+-- Evidence is never per haplotype: it is an observation about a LOCUS and must survive a
 -- re-clustering. Hanging it off a haplotype would destroy it every time the definition moves.
 --
--- It does NOT survive a re-BOUNDARYING for free, and pretending otherwise would be the same error
--- one level down. element_id encodes coordinates (ome_contig_start), and new boundaries move the
--- start -- so carrying evidence from one element set to the next is a COORDINATE-OVERLAP JOIN, not
--- an id join. An id join would look like it worked and would silently drop every element whose
--- boundary was corrected, which is exactly the population the re-run exists to fix.
+-- WHICH KEY IT IS JOINED ON DETERMINES WHAT IT SURVIVES, so the key type is a COLUMN rather than a
+-- convention. Three regimes, and they are not interchangeable:
+--
+--   key_type='captain'  captainID is an hmmsearch GENE CALL. Re-boundarying does not re-call genes,
+--                       so captain-keyed evidence carries across element sets BY ID.
+--   key_type='element'  element_id encodes ome_contig_START, which new boundaries move. Carrying it
+--                       across element sets is a COORDINATE-OVERLAP JOIN, never an id join -- an id
+--                       join looks like it worked while silently dropping every element whose
+--                       boundary was corrected, i.e. exactly the population the re-run exists to
+--                       fix. A silent zero shaped like a successful migration.
+--   NEITHER survives a RE-ANNOTATION. captainID is coordinate-derived too (it encodes the captain
+--                       gene's own start), so if a future run re-calls genes, BOTH keys move and
+--                       everything becomes an overlap join. "Captains are safe" is true only
+--                       against boundary changes; it is not a general property.
 CREATE TABLE IF NOT EXISTS evidence (
   element_set_id TEXT NOT NULL REFERENCES element_set(element_set_id),
-  element_id     TEXT NOT NULL,
+  key_type       TEXT NOT NULL,   -- 'captain' | 'element'  -- decides portability, see above
+  key_value      TEXT NOT NULL,   -- captainID or element_id
+  element_id     TEXT,            -- resolved member of THIS element set, may be NULL
   kind           TEXT NOT NULL,   -- 'insert' | 'relocate'
   call           TEXT,
   tier           TEXT,
@@ -163,6 +174,7 @@ CREATE TABLE IF NOT EXISTS evidence (
 );
 CREATE INDEX IF NOT EXISTS ix_mem_hap ON membership(assignment_id, haplotype_id);
 CREATE INDEX IF NOT EXISTS ix_ev_elem ON evidence(element_set_id, element_id);
+CREATE INDEX IF NOT EXISTS ix_ev_key  ON evidence(key_type, key_value);
 CREATE INDEX IF NOT EXISTS ix_elem_loc ON element(ome, contig, start);
 """
 
