@@ -557,6 +557,15 @@ def cmd_restriction(a):
         print("  A restriction that removes a genus almost entirely is a SELECTION. Every "
               "downstream\n  number on the restricted set inherits it, and it must be reported "
               "beside the result,\n  not in a methods note.")
+        print("\n  AND IT IS A REASON TO DIAGNOSE, NOT TO FILTER. A drop rate this concentrated is "
+              "rarely a\n  property of the elements -- it is usually a property of the COMPARISON. "
+              "Parastagonospora\n  reached 306 of 309 here because its isolates are too syntenic "
+              "for flank divergence to\n  localise a boundary at all (median span 344 kb against "
+              "15-20 kb elsewhere; median 66\n  co-linear anchors against 3-7), so the walk is "
+              "correctly reporting co-linearity rather\n  than mis-stopping. The fix for that is "
+              "an explicit UNINFORMATIVE call in the caller, which\n  keeps the genus in the "
+              "denominator as \'tested, not resolvable here\' -- not a filter that\n  deletes it "
+              "and leaves \'no elements found\' as the reading.")
     con.close()
 
 
