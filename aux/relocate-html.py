@@ -464,6 +464,161 @@ def ribbons(gsA, begA, endA, yA, gsB, begB, endB, yB, x0, w, groups, minrun=3):
     return o, len(pairs), sum(len(r) for r in runs)
 
 
+def read_insert(path):
+    """starfish insert's .insert.stats -- the empty-site call, keyed by elementCaptainID.
+
+    CAPTAIN-KEYED, so it joins to relocate across a re-boundarying by id. Note what insert does NOT
+    emit: a failure channel. It writes .bed and .stats, both success-only, so its denominator is
+    unobservable -- 10,237 rows against 41,271 captains corpus-wide, with "no element", "couldn't
+    test" and "assembly too fragmented" collapsed into the same silence. Any panel that draws
+    insert beside relocate must therefore never present insert's absence as a negative result.
+    """
+    rows, hdr = {}, None
+    if not path or not os.path.exists(path):
+        return rows
+    for line in open(path):
+        f = line.rstrip("\n").split("\t")
+        if line.startswith("#"):
+            hdr = [x.lstrip("#") for x in f]
+            continue
+        if hdr is None:
+            continue
+        d = dict(zip(hdr, f))
+        cap = d.get("elementCaptainID")
+        if cap:
+            rows.setdefault(cap, []).append(d)
+    return rows
+
+
+def panel_signature(rows, ins):
+    """THE SIGNATURE PLOT: the two evidence shapes, drawn as the opposites they are.
+
+    insert and relocate are not two measurements of one thing. They are disjoint by construction --
+    presence/ABSENCE against presence/PRESENCE -- and their signatures are mirror images:
+
+        insert    flanks SYNTENIC, middle PRESENT vs ABSENT      -> an empty site (+ its TSD)
+        relocate  middle SYNTENIC (same element), flanks DIVERGE -> a different site
+
+    Drawing them on one axis would imply a comparison that cannot exist; drawing them in the same
+    vocabulary would let insert's silence read as a relocate miss. So each gets its own row, its
+    own label, and its own legend, and the contrast is the point rather than a merge.
+
+    This is a SIGNATURE, not the gene-level view: no orthogroups, no arrows. It answers "what shape
+    of evidence is this" at a glance, which the orthogroup panel deliberately does not.
+    """
+    P = []
+    A = P.append
+    by_cap = defaultdict(list)
+    for r in rows:
+        by_cap[r["captainID"]].append(r)
+    caps = sorted(set(by_cap) | set(ins))
+    A('<div class="panel"><h2>Evidence signature &mdash; empty site vs different site</h2>')
+    A('<p class="note"><b>insert and relocate are disjoint by construction</b>: presence/ABSENCE '
+      'against presence/PRESENCE. An empty site leaves relocate nothing to compare, so these are '
+      'mirror shapes, not two attempts at one measurement &mdash; and they are drawn on separate '
+      'rows for that reason. <b>insert emits no failure channel</b> (.bed and .stats, both '
+      'success-only), so wherever it is silent that silence is unobservable, never a negative '
+      'result.</p>')
+    A('<div class="legend"><span class="key"><i class="sw" style="background:%s"></i>element '
+      '(syntenic middle)</span><span class="key"><i class="sw" style="background:%s"></i>flank, '
+      'aligned</span><span class="key"><i class="sw" style="background:%s"></i>empty site + target-'
+      'site duplication</span><span class="key"><i class="sw" style="background:%s"></i>flank '
+      'diverged</span></div>' % (INK, CALL_COLOUR["SAME_SITE"], CALL_COLOUR["ONE_SIDED"],
+                                 CALL_COLOUR["DIFFERENT_SITE_WEAK"]))
+    # 860 not 660: the per-row detail line (element/empty/TSD/flank) is long and trailed past a
+    # 660 box (AT RISK on the bounds check). Sized for the text, not for the bars.
+    W, RH = 860, 30
+    drawn = 0
+    for cap in caps:
+        segs = []
+        for d in ins.get(cap, []):
+            el = num(d.get("elementLength"))
+            fl = num(d.get("totalFlankAlignment"))
+            em = num(d.get("emptyLength"))
+            segs.append(("insert", d.get("quality", "?"), el, fl, em,
+                         d.get("emptySiteSeq", ""), d.get("emptyContigID", "")))
+        for r in by_cap.get(cap, []):
+            call = r.get("elementCall") or r.get("siteCall") or "?"
+            el = max(num(r.get("tgtEnd")) - num(r.get("tgtBegin")), 0)
+            aL, aR = fnum(r.get("flankAlnL"), 0) or 0, fnum(r.get("flankAlnR"), 0) or 0
+            pL, pR = fnum(r.get("flankPidL")), fnum(r.get("flankPidR"))
+            segs.append(("relocate", call, el, aL + aR, 0, "", r.get("tgtGenome", ""), pL, pR))
+        if not segs:
+            continue
+        drawn += 1
+        H = 16 + len(segs) * RH
+        o, y = [], 8
+        mx = max([x[2] + x[3] for x in segs] + [1])
+        sc = lambda v: (W - 420) * (v / float(mx))
+        for sg in segs:
+            kind, lab, el, fl, em = sg[0], sg[1], sg[2], sg[3], sg[4]
+            x = 150
+            o.append('<text class="who2" x="0" y="%d">%s</text>' % (y + 11, kind))
+            o.append('<text class="ctg2" x="0" y="%d">%s</text>' % (y + 21, html.escape(str(lab))))
+            fw = max(sc(fl) / 2.0, 2)
+            o.append('<rect x="%.1f" y="%d" width="%.1f" height="11" fill="%s" fill-opacity="0.75"/>'
+                     % (x, y + 2, fw, CALL_COLOUR["SAME_SITE"]))
+            x += fw
+            if kind == "insert":
+                ew = max(sc(el), 3)
+                o.append('<rect x="%.1f" y="%d" width="%.1f" height="11" fill="%s" '
+                         'fill-opacity="0.9"><title>element %s bp</title></rect>'
+                         % (x, y + 2, ew, INK, format(int(el), ",")))
+                o.append('<rect x="%.1f" y="%d" width="6" height="11" fill="%s"><title>empty site '
+                         '%s bp, TSD %s</title></rect>'
+                         % (x + ew + 5, y + 2, CALL_COLOUR["ONE_SIDED"], format(int(em), ","),
+                            html.escape(sg[5] or "-")))
+                o.append('<text class="bp" x="%.1f" y="%d">element %s bp &middot; empty %s bp '
+                         '&middot; TSD %s &middot; flanks %s bp aligned</text>'
+                         % (150, y + 26, format(int(el), ","), format(int(em), ","),
+                            html.escape(sg[5] or "-"), format(int(fl), ",")))
+                x += ew + 11
+            else:
+                ew = max(sc(el), 3)
+                o.append('<rect x="%.1f" y="%d" width="%.1f" height="11" fill="%s" '
+                         'fill-opacity="0.9"><title>element %s bp</title></rect>'
+                         % (x, y + 2, ew, INK, format(int(el), ",")))
+                x += ew
+                pL, pR = sg[7], sg[8]
+                div = [p for p in (pL, pR) if p is not None and p < 99.0]
+                col = CALL_COLOUR["DIFFERENT_SITE_WEAK"] if div else CALL_COLOUR["SAME_SITE"]
+                o.append('<rect x="%.1f" y="%d" width="%.1f" height="11" fill="%s" '
+                         'fill-opacity="0.75"/>' % (x, y + 2, fw, col))
+                o.append('<text class="bp" x="%.1f" y="%d">element %s bp &middot; flanks %s bp '
+                         'aligned &middot; identity L %s / R %s</text>'
+                         % (150, y + 26, format(int(el), ","), format(int(fl), ","),
+                            "n/a" if pL is None else "%.2f%%" % pL,
+                            "n/a" if pR is None else "%.2f%%" % pR))
+            o.append('<rect x="%.1f" y="%d" width="%.1f" height="11" fill="%s" '
+                     'fill-opacity="0.75"/>' % (x + 4, y + 2, fw, CALL_COLOUR["SAME_SITE"]))
+            y += RH
+        A('<div class="anat"><div class="anathead"><span class="capid">%s</span>'
+          '<span class="meta">%s</span></div>'
+          '<svg viewBox="0 0 %d %d" width="%d" height="%d" role="img" aria-label="evidence '
+          'signature for %s">%s</svg></div>'
+          % (html.escape(cap),
+             " + ".join(sorted({x[0] for x in segs})), W, H, W, H,
+             html.escape(cap), "".join(o)))
+    if not drawn:
+        A('<p class="note"><b>No signature drawn.</b> Neither relocate rows nor an insert table '
+          'were available for any captain here &mdash; a missing input, not an absence of '
+          'evidence.</p>')
+    both = len(set(by_cap) & set(ins))
+    if ins:
+        A('<p class="note"><b>%s</b> of these captains carry BOTH an insert and a relocate call. '
+          'Where only one is present that is not a disagreement: the two ask different questions '
+          'and an empty site is insert\'s case by construction, which relocate structurally cannot '
+          'call.</p>' % FS_frac(both, len(caps)))
+    A('</div>')
+    return "".join(P)
+
+
+def FS_frac(n, d, p=1):
+    if not d:
+        return "%d of 0 (not estimable)" % n
+    return "%s of %s (%.*f%%)" % (format(n, ","), format(d, ","), p, 100.0 * n / d)
+
+
 def read_viz(path):
     """relocate's own .relocate.viz.bed: contig, start, end, name, type, strand, group.
 
@@ -632,7 +787,7 @@ def panel_anatomy(rows, viz, gff=None, busco=None, groups=None, gkind=None):
     return "".join(P)
 
 
-def build(rows, title, truth_n=None, viz=None, gff=None, busco=None, groups=None, gkind=None):
+def build(rows, title, truth_n=None, viz=None, gff=None, busco=None, groups=None, gkind=None, ins=None):
     viz = viz or {}
     by_cap = defaultdict(list)
     for r in rows:
@@ -684,6 +839,7 @@ def build(rows, title, truth_n=None, viz=None, gff=None, busco=None, groups=None
       'measurement &mdash; it deliberately has no terminal tick, so an open edge cannot be mistaken '
       'for a called one.</p></div>')
 
+    A(panel_signature(rows, ins or {}))
     A(panel_locations(rows, by_cap))
     A(panel_anatomy(rows, viz, gff, busco, groups, gkind))
     A(panel_flanks(rows))
@@ -859,7 +1015,7 @@ def _safe(x):
     return re.sub(r"[^A-Za-z0-9._-]", "_", str(x))
 
 
-def write_site(rows, outdir, viz, title, hdr, gff=None, busco=None, groups=None, gkind=None):
+def write_site(rows, outdir, viz, title, hdr, gff=None, busco=None, groups=None, gkind=None, ins=None):
     """Multi-page: an index that ranks, a page per source genome, a page per captain.
 
     One page does not survive a corpus run -- 157,253 rows in a single document is unusable, and
@@ -958,7 +1114,7 @@ def write_site(rows, outdir, viz, title, hdr, gff=None, busco=None, groups=None,
     P.append('<p class="sub">%d comparisons &middot; %d captains &middot; %d query genomes '
              '&middot; %d target genomes</p>'
              % (len(rows), len(by_cap), len(by_src), len({r["tgtGenome"] for r in rows})))
-    P.append(build(rows, title, None, viz, gff, busco, groups, gkind))
+    P.append(build(rows, title, None, viz, gff, busco, groups, gkind, ins))
     P.append('<div class="panel"><h2>Query genomes</h2><table><thead><tr>'
              '<th class="s" onclick="rlSort(this)">genome</th>'
              '<th class="s" onclick="rlSort(this)">captains</th>'
@@ -987,6 +1143,10 @@ def main():
                     help="gene models (GFF3 or BED) for the loci. relocate emits BOUNDARIES, never "
                          "genes -- this is your own annotation, the same one starfish needs "
                          "upstream. Optional; absence is stated on the page.")
+    ap.add_argument("--insert", default=None,
+                    help="starfish insert .insert.stats -- draws the empty-site "
+                         "signature beside relocate's. Captain-keyed, so it joins "
+                         "across a re-boundarying.")
     ap.add_argument("--groups", default=None,
                     help="gene homology for the link ribbons: a 2-column tsv (geneID, groupID) or "
                          "master_starfish.tsv (overlap_gene/target_id). The criterion is printed "
@@ -1007,6 +1167,7 @@ def main():
     viz = read_viz(a.viz or a.stats.replace(".relocate.stats", ".relocate.viz.bed"))
     gff = read_gff(a.gff)
     groups, gkind = read_groups(a.groups)
+    ins = read_insert(a.insert)
     busco = set()
     if a.busco and os.path.exists(a.busco):
         for line in open(a.busco):
@@ -1020,11 +1181,11 @@ def main():
             if gid and gid not in ("Missing", "Fragmented"):
                 busco.add(gid)
     if a.outdir:
-        nf = write_site(rows, a.outdir, viz, "relocate — %s" % title, hdr, gff, busco, groups, gkind)
+        nf = write_site(rows, a.outdir, viz, "relocate — %s" % title, hdr, gff, busco, groups, gkind, ins)
         print("wrote %d pages to %s/  (%d rows, %d columns read by name)"
               % (nf, a.outdir, len(rows), len(hdr)))
         return
-    body = build(rows, "relocate — %s" % title, truth_n, viz, gff, busco, groups, gkind)
+    body = build(rows, "relocate — %s" % title, truth_n, viz, gff, busco, groups, gkind, ins)
     out = a.out or (a.stats.replace(".relocate.stats", "") + ".relocate.html")
     with open(out, "w") as fh:
         fh.write("<!doctype html><html lang=en><head><meta charset=utf-8>"

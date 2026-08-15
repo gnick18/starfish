@@ -27,26 +27,31 @@ RUN conda config --add channels defaults \
  && conda config --add channels conda-forge \
  && conda config --set channel_priority flexible
 
-# Pinned to starfish.yml where that file pins, so the image cannot drift from the published
-# environment on the tools whose OUTPUT this fork parses. An unpinned blast or metaeuk would change
-# what the parser sees without changing a line of code here.
-RUN conda install -y -n base \
-      perl=5.32 \
+# A SEPARATE ENV, NOT base. Installing into miniconda's base hit a python pin conflict --
+# sourmash and metaeuk pull mutually exclusive python ranges against the image's pinned
+# interpreter. starfish.def creates its own env for the same reason; this follows it.
+#
+# TRIMMED TO WHAT THE PIPELINE ACTUALLY CALLS: annotate needs metaeuk + hmmsearch + bedtools,
+# sketch and consolidate need bedtools, relocate needs blastn/makeblastdb, and everything is
+# driven by perl. sourmash, mummer4 and mafft are haplotype/alignment-lane tools this chain never
+# invokes -- carrying them only widened the solve that failed.
+RUN conda create -y -n sf python=3.10 \
+ && conda install -y -n sf \
+      perl \
       metaeuk=6.a5d39d9 \
       bedtools=2.30.0 \
       hmmer=3.3.2 \
       blast=2.12.0 \
       minimap2=2.24 \
-      samtools=1.16 \
-      mcl=14.137 \
-      sourmash=4.6.1 \
-      mummer4=4.0.0 \
-      mafft \
+      samtools \
  && conda clean -afy
 
-# starfish's perl entry points use these
-RUN cpan -T List::Util Getopt::Long File::Basename 2>/dev/null || true
-
-ENV PATH=/opt/conda/bin:$PATH
+# ALSO on profile.d, not only ENV. A login shell (`bash -lc`, which is the natural thing to type
+# and what this Dockerfile's own SHELL uses) sources conda's profile and OVERWRITES ENV PATH --
+# which silently yields /usr/bin/perl and no bioinformatics tools at all. The image looked built
+# and every tool reported MISSING. Setting it in both places makes the failure unrepresentable
+# instead of documented.
+RUN printf 'export PATH=/opt/conda/envs/sf/bin:$PATH\n' > /etc/profile.d/zz-sf.sh
+ENV PATH=/opt/conda/envs/sf/bin:/opt/conda/bin:$PATH
 WORKDIR /work
 CMD ["bash"]
