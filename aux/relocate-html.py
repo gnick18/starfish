@@ -283,7 +283,145 @@ def panel_flanks(rows):
     return "".join(P)
 
 
-def build(rows, title, truth_n=None):
+def read_viz(path):
+    """relocate's own .relocate.viz.bed: contig, start, end, name, type, strand, group.
+
+    It carries the CAPTAIN's position within each locus, which the stats table does not -- and the
+    captain is the one landmark that makes two loci comparable by eye. Optional: without it the
+    anatomy still draws, minus the landmark, and says so rather than drawing a bar with no captain
+    and letting a reader assume there isn't one.
+    """
+    out = defaultdict(list)
+    if not path or not os.path.exists(path):
+        return out
+    for line in open(path):
+        f = line.rstrip("\n").split("\t")
+        if len(f) < 7:
+            continue
+        ctg, beg, end, name, kind, strand, grp = f[0], f[1], f[2], f[3], f[4], f[5], f[6]
+        try:
+            beg, end = int(beg), int(end)
+        except ValueError:
+            continue
+        out[grp.split("|")[0]].append(dict(ctg=ctg, beg=beg, end=end, kind=kind, grp=grp,
+                                           strand=strand, name=name))
+    return out
+
+
+def panel_anatomy(rows, viz):
+    """The comparative locus view: source element and every target locus, drawn to one scale.
+
+    This is what relocate MEASURES, drawn as what it is. The lane summary above answers "what was
+    the call"; this answers "what does the evidence look like" -- how much of each flank aligned,
+    how well, and where the two loci stop agreeing.
+
+    ONE SCALE ACROSS ALL LOCI OF A CAPTAIN, never per-locus autoscaling. Two loci drawn to their
+    own widths look equally long whatever their spans, which is precisely the comparison a reader
+    is making by eye. A 40 kb element and a 344 kb over-walk must not be the same bar.
+
+    FLANKS ARE DRAWN FROM WHAT ALIGNED, NOT FROM THE WINDOW THAT WAS SEARCHED. A flank window is
+    what relocate looked at; flankAln is what it found. Drawing the window would make an
+    unmeasured side look identical to a measured one -- the same "fill means measured" rule the
+    lanes use, applied to the flanks.
+    """
+    by_cap = defaultdict(list)
+    for r in rows:
+        by_cap[r["captainID"]].append(r)
+    P = []
+    A = P.append
+    A('<div class="panel"><h2>Locus anatomy &mdash; source and every target, on one scale</h2>')
+    A('<p class="note">Flank bars are drawn from <b>what aligned</b> (<code>flankAln</code>), not '
+      'from the window that was searched: a window is what relocate looked at, an alignment is '
+      'what it found. Colour is the flank\'s identity where measured. All loci of a captain share '
+      'one scale, so a long locus looks long.</p>')
+
+    # Detail text sits UNDER its bar, left-aligned, never to the right of it: a label trailing a
+    # variable-width bar has no bound and clipped 31 elements on the first render. Anchoring
+    # everything at a fixed x makes the overflow unrepresentable rather than merely detected.
+    W, ROW, GAP, L = 700, 34, 10, 150
+    shown = 0
+    for cap, rs in sorted(by_cap.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:40]:
+        spans = []
+        for r in rs:
+            for b, e in ((num(r.get("srcBegin")), num(r.get("srcEnd"))),
+                         (num(r.get("tgtBegin")), num(r.get("tgtEnd")))):
+                if e > b:
+                    spans.append(e - b)
+        if not spans:
+            continue
+        shown += 1
+        smax = max(spans)
+        # 124 px reserved for the bp label that follows the widest bar; at 90 the
+        # longest label reached 704 in a 700 box (AT RISK on the bounds check).
+        sc = lambda bp: (W - L - 124) * (bp / float(smax))
+        n_tracks = 1 + len(rs)
+        H = 20 + n_tracks * (ROW + GAP)
+        o = []
+        caps = viz.get(cap, [])
+
+        def track(y, label, sub, beg, end, colour, measured, capmark=None, tag=""):
+            w = max(sc(end - beg), 3)
+            o.append('<text class="who2" x="0" y="%.1f">%s</text>' % (y + 11, html.escape(label)))
+            o.append('<text class="ctg2" x="0" y="%.1f">%s</text>' % (y + 22, html.escape(sub)))
+            if measured:
+                o.append('<rect x="%.1f" y="%.1f" width="%.1f" height="13" rx="3" fill="%s" '
+                         'fill-opacity="0.85" stroke="%s"/>' % (L, y + 4, w, colour, colour))
+            else:
+                o.append('<rect x="%.1f" y="%.1f" width="%.1f" height="13" rx="3" fill="none" '
+                         'stroke="%s" stroke-dasharray="3 3"/>' % (L, y + 4, w, UNMEASURED))
+            if capmark is not None and end > beg:
+                cx = L + sc(max(min(capmark - beg, end - beg), 0))
+                o.append('<rect x="%.1f" y="%.1f" width="4" height="19" fill="%s"><title>captain'
+                         '</title></rect>' % (cx - 2, y + 1, CAPTAIN))
+            o.append('<text class="bp" x="%.1f" y="%.1f">%s bp</text>'
+                     % (L + w + 6, y + 14, format(int(end - beg), ",")))
+            if tag:
+                o.append('<text class="bp" x="%.1f" y="%.1f">%s</text>'
+                         % (L, y + 28, html.escape(tag.strip())))
+
+        y = 6
+        r0 = rs[0]
+        srcb, srce = num(r0.get("srcBegin")), num(r0.get("srcEnd"))
+        cappos = next((c["beg"] for c in caps if c["kind"] == "cap"
+                       and c["grp"].endswith("|src")), None)
+        track(y, r0.get("srcGenome", "source"), r0.get("srcContig", ""), srcb, srce,
+              INK, True, cappos, "source element")
+        y += ROW + GAP
+        for r in rs:
+            call = r.get("elementCall") or r.get("siteCall") or "?"
+            mL, mR = num(r.get("measuredL")), num(r.get("measuredR"))
+            tb, te = num(r.get("tgtBegin")), num(r.get("tgtEnd"))
+            pidL, pidR = fnum(r.get("flankPidL")), fnum(r.get("flankPidR"))
+            alnL, alnR = fnum(r.get("flankAlnL"), 0) or 0, fnum(r.get("flankAlnR"), 0) or 0
+            gcap = next((c["beg"] for c in caps
+                         if c["kind"] == "cap" and r["tgtGenome"] in c["grp"]), None)
+            bits = []
+            for lab, aln, pid in (("L", alnL, pidL), ("R", alnR, pidR)):
+                bits.append("%s %s bp%s" % (lab, format(int(aln), ","),
+                                            "" if pid is None else " @ %.2f%%" % pid))
+            track(y, r["tgtGenome"], r["tgtContig"], tb, te,
+                  CALL_COLOUR.get(call, UNMEASURED), bool(mL and mR), gcap,
+                  call + "  \u00b7  flanks " + " / ".join(bits))
+            y += ROW + GAP
+        A('<div class="anat"><div class="anathead"><span class="capid">%s</span>'
+          '<span class="meta">%d comparison%s</span></div>'
+          '<svg viewBox="0 0 %d %d" width="%d" height="%d" role="img" aria-label="locus anatomy '
+          'for %s">%s</svg></div>'
+          % (html.escape(cap), len(rs), "" if len(rs) == 1 else "s", W, H, W, H,
+             html.escape(cap), "".join(o)))
+    if not shown:
+        A('<p class="note"><b>No locus coordinates in this run.</b> Nothing is drawn rather than '
+          'an empty axis.</p>')
+    elif len(by_cap) > 40:
+        A('<p class="note">Showing the %d captains with most comparisons, of %d. The remainder are '
+          'in the per-captain lanes below &mdash; <b>not omitted silently</b>.</p>'
+          % (shown, len(by_cap)))
+    A('</div>')
+    return "".join(P)
+
+
+def build(rows, title, truth_n=None, viz=None):
+    viz = viz or {}
     by_cap = defaultdict(list)
     for r in rows:
         by_cap[r["captainID"]].append(r)
@@ -335,6 +473,7 @@ def build(rows, title, truth_n=None):
       'for a called one.</p></div>')
 
     A(panel_locations(rows, by_cap))
+    A(panel_anatomy(rows, viz))
     A(panel_flanks(rows))
 
     # ---- per captain
@@ -429,6 +568,11 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:%(muted)s;
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 .dim{color:%(muted)s}
 .axl{font:10px ui-monospace,SFMono-Regular,Menlo,monospace}
+.anat{border-top:1px solid %(grid)s;padding:10px 0 4px}
+.anathead{display:flex;gap:10px;align-items:baseline;margin:0 0 2px}
+.who2{font:11.5px ui-monospace,SFMono-Regular,Menlo,monospace;fill:%(ink)s}
+.ctg2{font:9.5px ui-monospace,SFMono-Regular,Menlo,monospace;fill:%(muted)s}
+.bp{font:10px ui-monospace,SFMono-Regular,Menlo,monospace;fill:%(muted)s}
 @media (prefers-color-scheme:dark){
  body{background:#141413;color:#f0efec}
  .panel,.cap{border-color:#302f2c}
@@ -444,6 +588,7 @@ def main():
     ap.add_argument("stats")
     ap.add_argument("-o", "--out", default=None)
     ap.add_argument("--truth", default=None, help="curated boundaries, counted in the footer only")
+    ap.add_argument("--viz", default=None, help=".relocate.viz.bed; adds the captain landmark. Defaults to the sibling of <prefix>.relocate.stats")
     a = ap.parse_args()
     rows, hdr = read_stats(a.stats)
     if not rows:
@@ -453,7 +598,8 @@ def main():
     if a.truth and os.path.exists(a.truth):
         truth_n = sum(1 for l in open(a.truth) if l.strip() and not l.startswith("#"))
     title = os.path.basename(a.stats).replace(".relocate.stats", "")
-    body = build(rows, "relocate — %s" % title, truth_n)
+    viz = read_viz(a.viz or a.stats.replace(".relocate.stats", ".relocate.viz.bed"))
+    body = build(rows, "relocate — %s" % title, truth_n, viz)
     out = a.out or (a.stats.replace(".relocate.stats", "") + ".relocate.html")
     with open(out, "w") as fh:
         fh.write("<!doctype html><html lang=en><head><meta charset=utf-8>"
