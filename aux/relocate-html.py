@@ -270,7 +270,7 @@ def panel_flanks(rows):
     A('<svg viewBox="0 0 %d %d" width="%d" height="%d" role="img" aria-label="flank identity '
       'against alignment length">%s</svg>' % (W, H, W, H, "".join(o)))
     A('<p class="note"><b>Identity alone is not evidence.</b> A flank at 100% over a few hundred '
-      'bp and one at 100%% over 12 kb are different claims, so the axis is alignment length and '
+      'bp and one at 100% over 12 kb are different claims, so the axis is alignment length and '
       'the shaded band is where identity says little. Divergent flanks &mdash; the signal that a '
       'copy sits at a different site &mdash; are the points <i>low</i> on the y axis and <i>far '
       'right</i> on the x axis.</p>')
