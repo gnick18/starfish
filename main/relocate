@@ -1236,6 +1236,14 @@ sub Call_breakpoints {
 				# signature of a promiscuous gene family scattering hits genome-wide.
 				ewBlockL    => $ewBlock{'L'},
 				ewBlockR    => $ewBlock{'R'},
+				# FLANK IDENTITY, not just alignment LENGTH. Grant, 2026-08-14: "cant this be super easy
+				# then? just check if 100% of the area around the starship (+20-800kb) is identical and if
+				# so rule it out as no evidence of movement". It can, and this is the missing ingredient --
+				# Flank_homology has returned ($aln, $pid) all along and the pid was discarded at the row
+				# boundary, so the one number that says "these two neighbourhoods are the SAME sequence"
+				# never reached the output. Emitted append-only; idx 0-51 are unchanged.
+				flankPidL   => (defined $flankPid{'L'} ? $flankPid{'L'} : '.'),
+				flankPidR   => (defined $flankPid{'R'} ? $flankPid{'R'} : '.'),
 				flankAlnL   => ($flankAln{'L'} || 0),
 				flankAlnR   => ($flankAln{'R'} || 0),
 				nHopsL      => $res{'L'}->{'nHops'},
@@ -2453,10 +2461,10 @@ sub Print_stats {
 	# was elementCall(28) reading sideCallR, and since those share a vocabulary (DIFFERENT_SITE /
 	# SAME_SITE / UNSCORABLE) it yields wrong values with no exception raised anywhere.
 	# Anything new goes AFTER idx 40. Never in the middle.
-	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\tflankAlnL\tflankAlnR\tnHopsL\tnHopsR\trefinedL\trefinedR\tcapAnchors\tintCov\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\tnResumes\tresumeShiftBp\tmaxResumeGapBp\tewBlockL\tewBlockR\ttier\tunresolvedSide\tunresolvedReason\tunresolvedSpanBp\thopContinuesBpL\thopContinuesBpR\thopContigsL\thopContigsR\tnGapCrossL\tnGapCrossR\tgapCrossBpL\tgapCrossBpR\tgapShiftBpL\tgapShiftBpR\tgapRefusedL\tgapRefusedR\n";
+	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\tflankAlnL\tflankAlnR\tnHopsL\tnHopsR\trefinedL\trefinedR\tcapAnchors\tintCov\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\tnResumes\tresumeShiftBp\tmaxResumeGapBp\tewBlockL\tewBlockR\ttier\tunresolvedSide\tunresolvedReason\tunresolvedSpanBp\thopContinuesBpL\thopContinuesBpR\thopContigsL\thopContigsR\tnGapCrossL\tnGapCrossR\tgapCrossBpL\tgapCrossBpR\tgapShiftBpL\tgapShiftBpR\tgapRefusedL\tgapRefusedR\tflankPidL\tflankPidR\n";
 	my %tally;
 	foreach my $c (@{$calls}) {
-		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'flankAlnL'}, $c->{'flankAlnR'}, $c->{'nHopsL'}, $c->{'nHopsR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'intCov'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}, $c->{'nResumes'}, $c->{'resumeShiftBp'}, $c->{'maxResumeGapBp'}, $c->{'ewBlockL'}, $c->{'ewBlockR'}, $c->{'tier'}, $c->{'unresolvedSide'}, $c->{'unresolvedReason'}, $c->{'unresolvedSpanBp'}, $c->{'hopContinuesBpL'}, $c->{'hopContinuesBpR'}, $c->{'hopContigsL'}, $c->{'hopContigsR'}, $c->{'nGapCrossL'}, $c->{'nGapCrossR'}, $c->{'gapCrossBpL'}, $c->{'gapCrossBpR'}, $c->{'gapShiftBpL'}, $c->{'gapShiftBpR'}, $c->{'gapRefusedL'}, $c->{'gapRefusedR'}), "\n";
+		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'flankAlnL'}, $c->{'flankAlnR'}, $c->{'nHopsL'}, $c->{'nHopsR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'intCov'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}, $c->{'nResumes'}, $c->{'resumeShiftBp'}, $c->{'maxResumeGapBp'}, $c->{'ewBlockL'}, $c->{'ewBlockR'}, $c->{'tier'}, $c->{'unresolvedSide'}, $c->{'unresolvedReason'}, $c->{'unresolvedSpanBp'}, $c->{'hopContinuesBpL'}, $c->{'hopContinuesBpR'}, $c->{'hopContigsL'}, $c->{'hopContigsR'}, $c->{'nGapCrossL'}, $c->{'nGapCrossR'}, $c->{'gapCrossBpL'}, $c->{'gapCrossBpR'}, $c->{'gapShiftBpL'}, $c->{'gapShiftBpR'}, $c->{'gapRefusedL'}, $c->{'gapRefusedR'}, $c->{'flankPidL'}, $c->{'flankPidR'}), "\n";
 		$tally{$c->{'elementCall'}}++;
 	}
 	close($OUT);
