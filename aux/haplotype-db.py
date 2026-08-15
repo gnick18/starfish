@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+"""The haplotype database: every assignment is a ROW, never a schema assumption.
+
+  haplotype-db.py build  --db hap.sqlite --nodes nodes.txt --elements machinery_elements.tsv \
+                         --ome2species ome2species.tsv --assignment k510_j005_i15 \
+                         --k 510 --threshold 0.05 --inflation 1.5 --measure jaccard \
+                         [--coherence coh_k510.tsv] [--attachment att_k510.tsv] [--source shipped]
+  haplotype-db.py report --db hap.sqlite [--assignment ID]
+  haplotype-db.py hap    --db hap.sqlite --assignment ID --haplotype hap00094
+
+WHY THE SCHEMA LOOKS LIKE THIS, and it is the whole point of the file.
+
+"Haplotype" is not a fact about an element; it is the output of a clustering with parameters, and
+in this project those parameters are UNSETTLED and actively moving:
+
+  * the incumbent assignment is k=510 / edge 0.05 / MCL 1.5, and nothing on disk recorded that for
+    months -- a whole evening's analysis was labelled k=31 while running on the k=510 file;
+  * the chaining that makes some bins incoherent lives in the EDGE GRAPH, not in MCL (single-linkage
+    components 5,610 vs MCL 5,776, a 2.9% difference), so the live levers are the threshold, the
+    inflation, and whether similarity is Jaccard or CONTAINMENT -- not k alone;
+  * Jaccard divides by the union, so it is confounded by size, and the "size" in question is
+    min/max over DETECTED MACHINERY GENES -- an annotation artifact that reads as sequence
+    dissimilarity.
+
+So a database with one `haplotype` column would bake in a choice that is going to change, and every
+downstream count would silently mean something different after the change with no way to tell.
+Instead: `assignment` is a first-class table, `membership` is keyed by (assignment_id, element_id),
+and NO QUERY CAN NAME A HAPLOTYPE WITHOUT NAMING THE ASSIGNMENT THAT PRODUCED IT. Several
+assignments coexist in one file and can be compared. `similarity_measure` is recorded because a
+containment run is not a stricter Jaccard run -- it is a different measure, and mixing them in one
+column would be undetectable afterwards.
+
+THE ONE GUARD THIS FILE ENFORCES AT QUERY TIME: **a haplotype's taxonomic span is meaningless if
+the haplotype is not one object.** "Seen in 7 species" is the most quotable thing this database can
+produce and also the easiest to get wrong -- at k=510 the widest span is exactly 7 species, and at
+least one wide bin (hap00094) contains element pairs sharing NO detectable similarity. Every span
+this file reports therefore carries the coherence of the bin it came from, and `report` refuses to
+print a mover table without it. That is not a caption convention; it is in the query path.
+
+WHAT IS DELIBERATELY NOT HERE: any inclusion rule for a "known movers" dictionary. That rule depends
+on the definition being settled, and it is not. The schema supports it (evidence is per ELEMENT, so
+it survives a re-clustering) and the rule can be added as a view once there is a defensible k /
+threshold / measure. Building it now would bake today's parameters into a shipped artifact.
+
+CONTRIBUTION MODEL: `source` and `private` exist so a user's own genomes can live in the same file
+as the shipped set and be excluded from anything leaving the machine. **This file never transmits
+anything.** Sharing is an explicit, separate, user-initiated action; a database that could upload
+on its own would make every local run a disclosure decision the user did not knowingly take.
+"""
+import argparse
+import hashlib
+import os
+import sqlite3
+import sys
+from collections import defaultdict
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS assignment (
+  assignment_id     TEXT PRIMARY KEY,
+  method            TEXT NOT NULL,          -- e.g. 'sourmash+mcl'
+  k                 INTEGER,
+  edge_threshold    REAL,
+  inflation         REAL,
+  similarity_measure TEXT NOT NULL,         -- 'jaccard' | 'containment'  -- NOT interchangeable
+  source_file       TEXT,
+  source_sha256_12  TEXT,
+  n_elements        INTEGER,
+  n_haplotypes      INTEGER,
+  source            TEXT DEFAULT 'shipped', -- 'shipped' | 'local'
+  notes             TEXT
+);
+CREATE TABLE IF NOT EXISTS ome (
+  ome     TEXT PRIMARY KEY,
+  species TEXT,
+  genus   TEXT,
+  private INTEGER DEFAULT 0                 -- 1 = never include in anything leaving this machine
+);
+CREATE TABLE IF NOT EXISTS element (
+  element_id           TEXT PRIMARY KEY,
+  ome                  TEXT NOT NULL REFERENCES ome(ome),
+  contig               TEXT,
+  start                INTEGER,
+  end                  INTEGER,
+  -- min/max over DETECTED MACHINERY GENES. Named so it can never be read as element size:
+  -- two true copies annotated to different depth differ here with no difference in sequence.
+  machinery_extent_bp  INTEGER
+);
+CREATE TABLE IF NOT EXISTS membership (
+  assignment_id TEXT NOT NULL REFERENCES assignment(assignment_id),
+  element_id    TEXT NOT NULL REFERENCES element(element_id),
+  haplotype_id  TEXT NOT NULL,
+  PRIMARY KEY (assignment_id, element_id)
+);
+CREATE TABLE IF NOT EXISTS haplotype (
+  assignment_id   TEXT NOT NULL REFERENCES assignment(assignment_id),
+  haplotype_id    TEXT NOT NULL,
+  n_elements      INTEGER, n_omes INTEGER, n_species INTEGER, n_genera INTEGER,
+  n_pairs         INTEGER,
+  min_jaccard     REAL, median_jaccard REAL, max_jaccard REAL,
+  frac_pairs_zero REAL,
+  -- 'resolvable' | 'incoherent' | 'no_internal_structure' | 'singleton_no_pairs' | 'unmeasured'
+  -- 'unmeasured' is NOT 'coherent': a bin with no coherence input has not passed anything.
+  -- 'singleton_no_pairs' is NOT 'unmeasured': one element has no pairs, so coherence is
+  -- inapplicable rather than missing. Merging the two hides a real gap behind "mostly singletons".
+  coherence       TEXT DEFAULT 'unmeasured',
+  PRIMARY KEY (assignment_id, haplotype_id)
+);
+CREATE TABLE IF NOT EXISTS element_attachment (
+  assignment_id     TEXT NOT NULL REFERENCES assignment(assignment_id),
+  element_id        TEXT NOT NULL REFERENCES element(element_id),
+  median_j_to_rest  REAL,
+  n_zero_pairs      INTEGER,
+  n_pairs           INTEGER,
+  PRIMARY KEY (assignment_id, element_id)
+);
+-- Evidence is per ELEMENT on purpose: it is an observation about a locus and SURVIVES a
+-- re-clustering. Hanging it off a haplotype would destroy it every time the definition moves.
+CREATE TABLE IF NOT EXISTS evidence (
+  element_id TEXT NOT NULL REFERENCES element(element_id),
+  kind       TEXT NOT NULL,       -- 'insert' | 'relocate'
+  call       TEXT,
+  tier       TEXT,
+  detail     TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_mem_hap ON membership(assignment_id, haplotype_id);
+CREATE INDEX IF NOT EXISTS ix_ev_elem ON evidence(element_id);
+"""
+
+
+def sha12(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()[:12]
+
+
+def read_tsv(path, ncol=None):
+    out = []
+    with open(path) as fh:
+        for line in fh:
+            if line.startswith("#"):
+                continue
+            f = line.rstrip("\n").split("\t")
+            if ncol and len(f) < ncol:
+                continue
+            out.append(f)
+    return out
+
+
+def cmd_build(a):
+    con = sqlite3.connect(a.db)
+    con.executescript(SCHEMA)
+
+    # --- omes and taxonomy. Genus from the species binomial, NOT from the ome prefix: ome stems
+    # are 6-char abbreviations and collide across genera.
+    o2s = {}
+    for f in read_tsv(a.ome2species, 2):
+        sp = f[1].strip()
+        o2s[f[0]] = (sp, sp.split("_")[0] if sp else None)
+
+    # --- elements
+    elems = {}
+    for f in read_tsv(a.elements, 5):
+        ome, contig, start, end, eid = f[0], f[1], f[2], f[3], f[4]
+        try:
+            span = int(end) - int(start)
+        except ValueError:
+            span = None
+        elems[eid] = (ome, contig, start, end, span)
+
+    # --- membership
+    memb = {}
+    for f in read_tsv(a.nodes, 2):
+        if f[0] == "id":
+            continue
+        memb[f[0]] = f[1]
+
+    unknown = [e for e in memb if e not in elems]
+    if unknown:
+        sys.exit("FATAL: %d element(s) in %s are absent from %s (first: %s).\nA membership row "
+                 "with no element would become a haplotype member with no coordinates, ome or "
+                 "species -- and would silently shrink every span this database reports."
+                 % (len(unknown), a.nodes, a.elements, unknown[0]))
+
+    omes_used = {elems[e][0] for e in memb}
+    missing_tax = sorted(omes_used - set(o2s))
+    con.executemany("INSERT OR IGNORE INTO ome(ome,species,genus) VALUES (?,?,?)",
+                    [(o, o2s.get(o, (None, None))[0], o2s.get(o, (None, None))[1])
+                     for o in sorted(omes_used)])
+    con.executemany("INSERT OR IGNORE INTO element VALUES (?,?,?,?,?,?)",
+                    [(e, ) + elems[e] for e in sorted(memb)])
+
+    con.execute("INSERT OR REPLACE INTO assignment VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (a.assignment, a.method, a.k, a.threshold, a.inflation, a.measure,
+                 os.path.basename(a.nodes), sha12(a.nodes), len(memb),
+                 len(set(memb.values())), a.source, a.notes))
+    con.execute("DELETE FROM membership WHERE assignment_id=?", (a.assignment,))
+    con.executemany("INSERT INTO membership VALUES (?,?,?)",
+                    [(a.assignment, e, h) for e, h in sorted(memb.items())])
+
+    # --- per-haplotype rollup
+    members = defaultdict(list)
+    for e, h in memb.items():
+        members[h].append(e)
+    coh = {}
+    if a.coherence:
+        for f in read_tsv(a.coherence, 7):
+            if f[0] in ("haplotype", "#haplotype"):
+                continue
+            coh[f[0]] = f
+    rows = []
+    for h, es in members.items():
+        omes = {elems[e][0] for e in es}
+        sps = {o2s.get(o, (None, None))[0] for o in omes} - {None}
+        gns = {o2s.get(o, (None, None))[1] for o in omes} - {None}
+        c = coh.get(h)
+        if c:
+            npair, mn, md, mx, fz = int(c[2]), float(c[3]), float(c[4]), float(c[5]), float(c[6])
+            status = ("no_internal_structure" if mx - mn <= 1e-3 else
+                      "incoherent" if fz > 0 else "resolvable")
+        else:
+            npair = mn = md = mx = fz = None
+            # A SINGLETON HAS NO PAIRS, so it is not-applicable rather than not-yet-measured.
+            # Folding the two together made 49.8% of this corpus read as a measurement gap when
+            # half of it is a structural impossibility -- and it would equally hide a real gap
+            # behind "well, most of those are singletons".
+            status = "singleton_no_pairs" if len(es) < 2 else "unmeasured"
+        rows.append((a.assignment, h, len(es), len(omes), len(sps), len(gns),
+                     npair, mn, md, mx, fz, status))
+    con.execute("DELETE FROM haplotype WHERE assignment_id=?", (a.assignment,))
+    con.executemany("INSERT INTO haplotype VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+
+    if a.attachment:
+        att = []
+        for f in read_tsv(a.attachment, 4):
+            if f[0] in ("element_id", "#element_id"):
+                continue
+            att.append((a.assignment, f[0], float(f[1]), int(f[2]),
+                        int(f[3]) if len(f) > 3 else None))
+        con.execute("DELETE FROM element_attachment WHERE assignment_id=?", (a.assignment,))
+        con.executemany("INSERT INTO element_attachment VALUES (?,?,?,?,?)", att)
+
+    con.commit()
+    n_unmeas = sum(1 for r in rows if r[11] == "unmeasured")
+    n_single = sum(1 for r in rows if r[11] == "singleton_no_pairs")
+    sys.stderr.write(
+        "[hapdb] assignment %s: %s elements, %s haplotypes, %s omes, measure=%s\n"
+        % (a.assignment, format(len(memb), ","), format(len(members), ","),
+           format(len(omes_used), ","), a.measure))
+    if missing_tax:
+        sys.stderr.write("[hapdb] WARNING: %d ome(s) have NO species mapping and will report "
+                         "n_species below their true value (first: %s)\n"
+                         % (len(missing_tax), missing_tax[0]))
+    if n_unmeas:
+        sys.stderr.write("[hapdb] %d of %d haplotypes have coherence='unmeasured' -- pass "
+                         "--coherence to fill them. UNMEASURED IS NOT COHERENT.\n"
+                         % (n_unmeas, len(rows)))
+    if n_single:
+        sys.stderr.write("[hapdb] %d of %d are singletons (no pairs, so coherence is inapplicable "
+                         "-- reported separately, never as a pass)\n" % (n_single, len(rows)))
+    con.close()
+
+
+def _assignments(con):
+    return con.execute("SELECT assignment_id, k, edge_threshold, inflation, similarity_measure, "
+                       "n_elements, n_haplotypes, source FROM assignment "
+                       "ORDER BY assignment_id").fetchall()
+
+
+def cmd_report(a):
+    con = sqlite3.connect(a.db)
+    asg = _assignments(con)
+    if not asg:
+        sys.exit("FATAL: %s holds no assignments." % a.db)
+    print("ASSIGNMENTS IN %s" % a.db)
+    print("  %-22s %6s %8s %6s %-12s %9s %9s %s"
+          % ("assignment", "k", "thresh", "infl", "measure", "elements", "haplotypes", "source"))
+    for r in asg:
+        print("  %-22s %6s %8s %6s %-12s %9s %9s %s"
+              % (r[0], r[1], r[2], r[3], r[4], format(r[5], ","), format(r[6], ","), r[7]))
+    if len({r[4] for r in asg}) > 1:
+        print("  NOTE: this file mixes similarity measures. Jaccard and containment are DIFFERENT "
+              "measures, not strict/loose settings of one -- never pool them.")
+
+    for aid in ([a.assignment] if a.assignment else [r[0] for r in asg]):
+        print("\n--- %s" % aid)
+        tot, = con.execute("SELECT COUNT(*) FROM haplotype WHERE assignment_id=?", (aid,)).fetchone()
+        for st, n in con.execute("SELECT coherence, COUNT(*) FROM haplotype WHERE assignment_id=? "
+                                 "GROUP BY coherence ORDER BY COUNT(*) DESC", (aid,)):
+            print("  coherence %-22s %6d of %d (%.1f%%)" % (st, n, tot, 100.0 * n / tot))
+
+        # THE GUARD. Widest taxonomic spans, each carrying the coherence of its own bin -- because
+        # "seen in N species" is the most quotable and most easily wrong thing here.
+        print("\n  WIDEST TAXONOMIC SPANS -- coherence shown because the span means nothing "
+              "without it:")
+        print("  %-12s %5s %6s %7s %7s  %-22s %s"
+              % ("haplotype", "n", "omes", "species", "genera", "coherence", "frac_pairs_zero"))
+        q = con.execute("SELECT haplotype_id,n_elements,n_omes,n_species,n_genera,coherence,"
+                        "frac_pairs_zero FROM haplotype WHERE assignment_id=? "
+                        "ORDER BY n_species DESC, n_genera DESC LIMIT 10", (aid,))
+        risky = 0
+        for h, ne, no, nsp, ng, co, fz in q:
+            flag = ""
+            if co == "incoherent":
+                flag, risky = "  <-- NOT ONE OBJECT", risky + 1
+            elif co == "unmeasured":
+                flag = "  <-- coherence unmeasured; this is not a pass"
+            print("  %-12s %5d %6d %7d %7d  %-22s %s%s"
+                  % (h, ne, no, nsp, ng, co,
+                     "n/a" if fz is None else "%.4f" % fz, flag))
+        if risky:
+            print("\n  %d of the 10 widest spans sit in bins that are NOT ONE OBJECT. Their species "
+                  "counts are counting more than one thing and must not be quoted as one "
+                  "element's range." % risky)
+        else:
+            print("\n  None of the 10 widest spans is in a bin flagged incoherent -- but check the "
+                  "coherence column above for 'unmeasured' before treating that as clearance.")
+    con.close()
+
+
+def cmd_hap(a):
+    con = sqlite3.connect(a.db)
+    row = con.execute("SELECT n_elements,n_omes,n_species,n_genera,n_pairs,min_jaccard,"
+                      "median_jaccard,max_jaccard,frac_pairs_zero,coherence FROM haplotype "
+                      "WHERE assignment_id=? AND haplotype_id=?",
+                      (a.assignment, a.haplotype)).fetchone()
+    if not row:
+        sys.exit("FATAL: %s is not in assignment %s of %s" % (a.haplotype, a.assignment, a.db))
+    ne, no, nsp, ng, npair, mn, md, mx, fz, co = row
+    meas, k = con.execute("SELECT similarity_measure,k FROM assignment WHERE assignment_id=?",
+                          (a.assignment,)).fetchone()
+    print("%s  (assignment %s, k=%s, measure=%s)" % (a.haplotype, a.assignment, k, meas))
+    print("  %d elements in %d omes / %d species / %d genera" % (ne, no, nsp, ng))
+    print("  coherence: %s" % co)
+    if md is not None:
+        ident = ""
+        if meas == "jaccard" and k:
+            import math
+            if md > 0:
+                ident = "  (~%.2f%% identity at k=%s)" % (100 * math.exp(math.log(md) / k), k)
+        print("  within-haplotype %s: min %.4f median %.4f max %.4f over %d pairs%s"
+              % (meas, mn, md, mx, npair, ident))
+        print("  fraction of pairs sharing nothing: %.4f" % fz)
+    if co == "incoherent":
+        print("  ** THIS BIN IS NOT ONE OBJECT. Its taxonomic span counts more than one thing.")
+    elif co == "unmeasured":
+        print("  ** COHERENCE UNMEASURED -- that is not the same as coherent.")
+
+    print("\n  every isolate, species and genus this haplotype has been seen in:")
+    q = con.execute("SELECT o.ome, o.species, o.genus, e.element_id, e.contig, "
+                    "e.machinery_extent_bp, a.median_j_to_rest, a.n_zero_pairs "
+                    "FROM membership m JOIN element e ON e.element_id=m.element_id "
+                    "JOIN ome o ON o.ome=e.ome "
+                    "LEFT JOIN element_attachment a ON a.element_id=m.element_id "
+                    "AND a.assignment_id=m.assignment_id "
+                    "WHERE m.assignment_id=? AND m.haplotype_id=? ORDER BY o.genus,o.species,o.ome",
+                    (a.assignment, a.haplotype))
+    print("  %-12s %-32s %11s %9s %6s" % ("ome", "species", "extent_bp", "attach", "zeros"))
+    for ome, sp, gn, eid, ctg, span, att, nz in q:
+        print("  %-12s %-32s %11s %9s %6s"
+              % (ome, sp or "(no mapping)", "n/a" if span is None else format(span, ","),
+                 "n/a" if att is None else "%.3f" % att, "n/a" if nz is None else nz))
+    print("\n  extent_bp is min/max over DETECTED MACHINERY GENES, not element size: two true "
+          "copies\n  annotated to different depth differ here with no difference in sequence.")
+    con.close()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    b = sub.add_parser("build")
+    b.add_argument("--db", required=True)
+    b.add_argument("--nodes", required=True)
+    b.add_argument("--elements", required=True)
+    b.add_argument("--ome2species", required=True)
+    b.add_argument("--assignment", required=True, help="id for THIS clustering, e.g. k510_j005_i15")
+    b.add_argument("--method", default="sourmash+mcl")
+    b.add_argument("--k", type=int)
+    b.add_argument("--threshold", type=float)
+    b.add_argument("--inflation", type=float)
+    b.add_argument("--measure", required=True, choices=["jaccard", "containment"],
+                   help="containment is a DIFFERENT measure, not a stricter jaccard")
+    b.add_argument("--coherence", help="haplotype/n_elements/n_pairs/min/median/max/frac_pairs_zero")
+    b.add_argument("--attachment", help="element_id/median_j_to_rest/n_zero_pairs/n_pairs")
+    b.add_argument("--source", default="shipped", choices=["shipped", "local"])
+    b.add_argument("--notes", default=None)
+    b.set_defaults(fn=cmd_build)
+
+    r = sub.add_parser("report")
+    r.add_argument("--db", required=True)
+    r.add_argument("--assignment")
+    r.set_defaults(fn=cmd_report)
+
+    h = sub.add_parser("hap")
+    h.add_argument("--db", required=True)
+    h.add_argument("--assignment", required=True)
+    h.add_argument("--haplotype", required=True)
+    h.set_defaults(fn=cmd_hap)
+
+    a = ap.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()
