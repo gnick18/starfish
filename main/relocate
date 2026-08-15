@@ -80,6 +80,9 @@ Required, with defaults:
 --minflank          INT    bp of co-linear sequence required BEYOND a breakpoint
                            to call a site SAME_SITE rather than DIFFERENT_SITE.
                            (default: 10000)
+--maxelsewhere      INT    ceiling on the same count: above this the flank is REPETITIVE and
+                           locates nothing, so the side becomes non-evidence rather than
+                           positive evidence of relocation [50; 0 disables]
 --minelsewhere      INT    chunks of the source flank that must be found TOGETHER
                            elsewhere in the target before a side counts as a
                            different site. guards against a single conserved gene
@@ -263,8 +266,10 @@ main: {
 		'startradius=i',
 		'growth=i',
 		'prefilter!',
+		'upstream=i',
 		'maxgapchunks=i',
 		'minelsewhere=i',
+		'maxelsewhere=i',
 		'elsewherespan=i',
 		'maxgapbp=i',
 		'resume!',
@@ -309,6 +314,7 @@ main: {
 --minanchor            $opts{'minanchor'}
 --minflank             $opts{'minflank'}
 --minelsewhere         $opts{'minelsewhere'}
+--maxelsewhere         $opts{'maxelsewhere'}
 --maxgapbp             $opts{'maxgapbp'} (= $opts{'maxgapchunks'} chunks of $opts{'chunk'} bp)
 blastn                 $opts{blastopts}\n\n";
 
@@ -519,7 +525,7 @@ blastn                 $opts{blastopts}\n\n";
 		$datestring = localtime();
 		print "[$datestring] round 0: prefilter scout, captain chunks only\n";
 		# kFrom = kTo = 0 tiles the captain chunk and nothing else
-		($capChunks) = Tile_chunks($capCoords, $assemblies, \%contigLength, $opts{'chunk'}, $maxElementLength, $opts{'separator'}, 0, 0, undef);
+		($capChunks) = Tile_chunks($capCoords, $assemblies, \%contigLength, $opts{'chunk'}, $maxElementLength, $opts{'separator'}, 0, 0, undef, $opts{'upstream'});
 		my ($h0, $amb0) = Blast_chunks($capChunks, $assemblies, \%opts, 0);
 		@chunkAll{keys %{$capChunks}} = values %{$capChunks};
 		foreach my $q (keys %{$h0}) { foreach my $c (keys %{$h0->{$q}}) { push @{$hitAll{$q}{$c}}, @{$h0->{$q}{$c}}; } }
@@ -553,7 +559,7 @@ blastn                 $opts{blastopts}\n\n";
 	while (1) {
 		$round++;
 		my $kFrom = ($round == 1) ? 0 : int($opts{'startradius'} * ($opts{'growth'} ** ($round - 2)) / $opts{'chunk'});
-		my ($new) = Tile_chunks($capCoords, $assemblies, \%contigLength, $opts{'chunk'}, $maxElementLength, $opts{'separator'}, $kFrom, $kNow, $open);
+		my ($new) = Tile_chunks($capCoords, $assemblies, \%contigLength, $opts{'chunk'}, $maxElementLength, $opts{'separator'}, $kFrom, $kNow, $open, $opts{'upstream'});
 		my $nNew = scalar keys %{$new};
 		$datestring = localtime();
 		printf("[%s] round %d: radius %d kb, %d new chunks%s\n", $datestring, $round,
@@ -673,7 +679,7 @@ sub Parse_captains {
 }
 
 sub Tile_chunks {
-	my ($capCoords, $assemblies, $contigLength, $chunkSize, $maxElementLength, $SEP, $kFrom, $kTo, $only) = @_;
+	my ($capCoords, $assemblies, $contigLength, $chunkSize, $maxElementLength, $SEP, $kFrom, $kTo, $only, $opts_upstream) = @_;
 	$kFrom = 0 if (not defined $kFrom);
 	my %chunks;
 	foreach my $captainID (keys %{$capCoords}) {
@@ -687,12 +693,39 @@ sub Tile_chunks {
 		next if (defined $only && !exists $only->{$captainID});
 		my $nSteps = (defined $kTo) ? $kTo : int($maxElementLength / $chunkSize) + 1;
 
+		# ASYMMETRIC TILING (--upstream). A Starship captain is a tyrosine recombinase sitting at
+		# ONE END of the element, so only one direction from it can contain element; the other is
+		# host flank. Tiling both sides to --length max therefore spends about HALF the search
+		# walking into sequence that cannot hold the element -- and --length max is per SIDE, so
+		# `--length 15000-800000` searches 1.6 Mb per captain, not 800 kb.
+		#
+		# The upstream side is not skipped, only BOUNDED: relocate still has to see the flank
+		# diverge there to place the near boundary at all. It needs enough to run the flank test,
+		# not enough to hold an element.
+		#
+		# DEFAULT IS 0 = SYMMETRIC, i.e. exactly the old behaviour. This changes nothing unless
+		# asked, because it rests on a biological prior (captain at the 5' end) that holds for the
+		# named families but has not been checked across all 14 YRsuperfams here.
+		#
+		# STRAND IS REQUIRED AND NEVER GUESSED. L/R are named by CONTIG orientation, deliberately,
+		# so that a breakpoint needs no sign convention -- which is why capStrand was read and never
+		# used before now. A captain with neither '+' nor '-' falls back to symmetric rather than
+		# picking a side: truncating the element end is a silent, systematic, one-directional error,
+		# and it would look like a boundary failure rather than a bug.
+		my ($nStepsR, $nStepsL) = ($nSteps, $nSteps);
+		if (($opts_upstream || 0) > 0 && ($capStrand eq '+' || $capStrand eq '-')) {
+			my $upSteps = int($opts_upstream / $chunkSize) + 1;
+			$upSteps = $nSteps if ($upSteps > $nSteps);
+			if ($capStrand eq '+') { $nStepsL = $upSteps }   # element runs to higher coords
+			else                   { $nStepsR = $upSteps }   # element runs to lower coords
+		}
+
 		# The captain itself is the anchor: it is what tells us a target genome carries a related
 		# element at all. Tiling only OUTWARD leaves the anchor untested, so a target whose first
 		# outward chunk happens not to align looks like it has no copy when it plainly does.
 		$chunks{"${captainID}|C|0"} = [$captainID, $genomeID, $contigID, $capBegin, $capEnd, 'C', 0] if ($kFrom == 0);
 
-		for (my $k = $kFrom; $k < $nSteps; $k++) {
+		for (my $k = $kFrom; $k < $nStepsR; $k++) {
 			my $rEnd   = $capEnd + ($k + 1) * $chunkSize;
 			my $rBegin = $capEnd + $k * $chunkSize + 1;
 			last if ($rBegin > $clen);
@@ -700,7 +733,7 @@ sub Tile_chunks {
 			last if ($rEnd - $rBegin + 1 < 500); # too short to align meaningfully
 			$chunks{"${captainID}|R|${k}"} = [$captainID, $genomeID, $contigID, $rBegin, $rEnd, 'R', $k];
 		}
-		for (my $k = $kFrom; $k < $nSteps; $k++) {
+		for (my $k = $kFrom; $k < $nStepsL; $k++) {
 			my $lBegin = $capBegin - ($k + 1) * $chunkSize;
 			my $lEnd   = $capBegin - $k * $chunkSize - 1;
 			last if ($lEnd < 1);
@@ -1017,6 +1050,37 @@ sub Call_breakpoints {
 						# homologous but not co-linear: the locus is shared and the flank has drifted
 						$sideCall{$side} = 'SAME_SITE';
 						push @warn, sprintf("%s:flank_diverged_not_different(%dbp_at_%.0f%%)", $side, $aln, $pid);
+					} elsif ($opts->{'maxelsewhere'} && $ewBlock{$side} > $opts->{'maxelsewhere'}) {
+						# THE FLANK IS EVERYWHERE, SO IT LOCATES NOTHING. The gate below reads "found
+						# elsewhere in the target" as positive evidence of relocation and treats MORE
+						# chunks as STRONGER -- right at the low end, exactly backwards at the high
+						# end. A flank recovered in 3 blocks is one displaced copy. A flank recovered
+						# in 111 blocks is a REPEAT, and a repeat carries no positional information:
+						# it is found away from the element because it is found everywhere, not
+						# because the element moved.
+						#
+						# MEASURED on the non-Pezizomycotina control (9 species where Starships are
+						# not established, so a DIFFERENT_SITE is a false positive unless it is a
+						# discovery) against the starbase-curated gold set:
+						#
+						#             n sides   median ewBlock   >50     >100
+						#   non-Pez      50         111         64.0%   52.0%
+						#   gold         42          29          2.4%    2.4%
+						#
+						# Call-level ceiling sweep (a call survives only if EVERY evidence-bearing
+						# side is under it) -- gold kept / non-Pezizo kept:
+						#   none 100.0%/100.0%   150 97.0%/63.3%   100 97.0%/36.7%
+						#     50  97.0%/ 26.7%    40 97.0%/26.7%    30 63.6%/20.0%
+						# Flat from 40 to 50, collapses below 40. So 50 is the widest setting that
+						# costs one gold call (32 of 33) while removing 73% of the control positives.
+						#
+						# THIS IS NOT ABSENCE, and the distinction is why it is grouped with the
+						# untestable states rather than the weak ones. FLANK_ABSENT means the flank
+						# was not found. This means it was found so often that finding it says
+						# nothing -- a non-informative side must not supply half of a boundary call.
+						$sideCall{$side} = 'FLANK_REPETITIVE';
+						push @warn, sprintf("%s:flank_repetitive(%d_blocks_over_%d)",
+						                    $side, $ewBlock{$side}, $opts->{'maxelsewhere'});
 					} elsif ($ewBlock{$side} >= $opts->{'minelsewhere'}) {
 						# the flank IS in this genome, just not next to the element. Positive evidence.
 						# GATED ON A BLOCK, NOT A COUNT. The old test was elsewhereBeyond > 0: a
@@ -1082,21 +1146,35 @@ sub Call_breakpoints {
 			my ($unresolvedSide, $unresolvedReason, $unresolvedSpan) = ('.', '.', 0);
 			if ($sideCall{'L'} eq 'UNSCORABLE' || $sideCall{'R'} eq 'UNSCORABLE') {
 				$siteCall = 'UNSCORABLE';
-			} elsif ($sideCall{'L'} eq 'FLANK_UNTESTABLE' || $sideCall{'R'} eq 'FLANK_UNTESTABLE') {
+			} elsif ($sideCall{'L'} eq 'FLANK_UNTESTABLE' || $sideCall{'R'} eq 'FLANK_UNTESTABLE'
+			      || $sideCall{'L'} eq 'FLANK_REPETITIVE' || $sideCall{'R'} eq 'FLANK_REPETITIVE') {
 				# Resolved BEFORE the weak set, deliberately. FLANK_UNTESTABLE used to be
 				# FLANK_ABSENT, which is a member of the weak set, so a side with no usable sequence
 				# counted as half the evidence for a boundary. That is how 77.4% of
 				# DIFFERENT_SITE_WEAK came to rest on a flank window the contig could not fill.
-				my $u = ($sideCall{'L'} eq 'FLANK_UNTESTABLE') ? 'L' : 'R';
+				#
+				# FLANK_REPETITIVE joins it here rather than in the weak set for the same reason and
+				# NOT the same cause: untestable means no sequence to measure, repetitive means the
+				# measurement returned a value that cannot localise anything. Both are non-evidence,
+				# and non-evidence must not be half a boundary. They are reported apart because the
+				# remedy differs -- a longer contig fixes untestable, nothing fixes repetitive.
+				my $u = ($sideCall{'L'} eq 'FLANK_UNTESTABLE' || $sideCall{'L'} eq 'FLANK_REPETITIVE') ? 'L' : 'R';
 				my $o = ($u eq 'L') ? 'R' : 'L';
+				my $why = ($sideCall{$u} eq 'FLANK_REPETITIVE') ? 'flank_repetitive'
+				                                                : 'flank_window_truncated';
 				if ($sideCall{$o} eq 'SAME_SITE') {
 					$siteCall = 'SAME_SITE';       # a positive on the other side still decides
+				} elsif ($sideCall{$o} eq 'FLANK_UNTESTABLE' || $sideCall{$o} eq 'FLANK_REPETITIVE') {
+					# BOTH sides non-informative. Nothing was resolved on either end, so there is no
+					# boundary to report and no direction to report it in.
+					$siteCall = 'UNSCORABLE';
+					push @warn, 'both_sides_uninformative';
 				} elsif ($sideCall{$o} eq 'DIFFERENT_SITE' || $sideCall{$o} eq 'FLANK_ABSENT') {
 					# one side genuinely resolved, one side had no sequence to resolve WITH -- the
 					# same shape as a co-linear-to-the-limit ONE_SIDED, so it reports as one.
 					$siteCall = 'ONE_SIDED';
 					$unresolvedSide   = $u;
-					$unresolvedReason = 'flank_window_truncated';
+					$unresolvedReason = $why;
 					$unresolvedSpan   = $flankMargin{$u} || 0;   # bp that WERE available
 				} else {
 					# both untestable, or the other side never broke: nothing was resolved anywhere
@@ -2772,6 +2850,7 @@ sub Opts_check {
 	# construction rather than by tuning, but "lossless" is a claim about this code, and a default
 	# that quietly changes what a run searches is not something a reader can audit after the fact.
 	$opts->{'prefilter'} = 0 if (not defined $opts->{'prefilter'});
+	$opts->{'upstream'}  = 0 if (not defined $opts->{'upstream'});
 	# 30 kb of internal difference crossed, DERIVED from bp so --chunk does not move it. Set from the
 	# synthetic cargo case, where 2 chunks left a real relocation called SAME_SITE and 6 recovered
 	# the boundary to 1 bp. NOTE this is the one default taken from synthetic rather than real data:
@@ -2843,6 +2922,11 @@ sub Opts_check {
 	# 3 chunks = 15 kb at the default --chunk. Below that the evidence is single-gene scale and a
 	# conserved family can supply it in any genome; see the DIFFERENT_SITE gate in Call_breakpoints.
 	$opts->{'minelsewhere'} = 3 if (not defined $opts->{'minelsewhere'});
+	# CEILING ON THE SAME QUANTITY THE FLOOR GATES. --minelsewhere asks "was the flank found
+	# elsewhere at all"; --maxelsewhere asks "was it found so often that finding it means nothing".
+	# Default 50 from the sweep in the FLANK_REPETITIVE branch: keeps 32 of 33 gold calls (97.0%)
+	# and removes 22 of 30 non-Pezizomycotina control positives (73%). Set 0 to disable.
+	$opts->{'maxelsewhere'} = 50 if (not defined $opts->{'maxelsewhere'});
 	$opts->{'elsewherespan'} = 0 if (not defined $opts->{'elsewherespan'});   # 0 = use --length max
 	# MATCHES `insert`: dc-megablast, always sensitive, filter afterward with --pid.
 	#
