@@ -284,6 +284,104 @@ def panel_flanks(rows):
     return "".join(P)
 
 
+def read_gff(path):
+    """Gene models per contig, from GFF3 or BED. RELOCATE DOES NOT EMIT GENES.
+
+    It is a boundary tool: its outputs are .relocate.stats / .bed / .viz.bed / .viz.list /
+    .absent / .captains.{tsv,json}, and not one of them carries a gene. Gene models come from the
+    user's own annotation -- the same GFF starfish already requires upstream -- so this is an
+    OPTIONAL input and its absence is stated on the page rather than silently drawing empty loci.
+
+    Accepts GFF3 (uses mRNA/gene/CDS rows) or a 4+ column BED.
+    """
+    g = defaultdict(list)
+    if not path or not os.path.exists(path):
+        return g
+    with open(path) as fh:
+        for line in fh:
+            if line.startswith("#"):
+                continue
+            f = line.rstrip("\n").split("\t")
+            if len(f) >= 9 and f[2] in ("mRNA", "gene", "CDS"):
+                try:
+                    b, e = int(f[3]) - 1, int(f[4])
+                except ValueError:
+                    continue
+                m = re.search(r"ID=([^;]+)", f[8])
+                g[f[0]].append((b, e, f[6], m.group(1) if m else ""))
+            elif len(f) >= 3 and not line.startswith("track"):
+                try:
+                    b, e = int(f[1]), int(f[2])
+                except ValueError:
+                    continue
+                g[f[0]].append((b, e, f[5] if len(f) > 5 else ".", f[3] if len(f) > 3 else ""))
+    for k in g:
+        g[k].sort()
+    return g
+
+
+def genes_in(gff, ctg, beg, end):
+    return [x for x in gff.get(ctg, []) if x[1] > beg and x[0] < end]
+
+
+def arrows(gs, beg, end, x0, w, y, h=9, busco=None):
+    """Gene arrows on a locus track -- the antiSMASH shape.
+
+    Arrow POINTS give strand; that is the whole reason to draw arrows rather than boxes, and a
+    gene too narrow to show a point is drawn as a box instead of a misleading fake arrowhead.
+    """
+    o = []
+    span = max(end - beg, 1)
+    for gb, ge, st, gid in gs:
+        a = x0 + w * (max(gb, beg) - beg) / span
+        b = x0 + w * (min(ge, end) - beg) / span
+        gw = max(b - a, 1.0)
+        col = CAPTAIN if (busco and gid in busco) else "#7b8a86"
+        tip = min(4.0, gw)
+        if gw <= 2.5:
+            o.append('<rect x="%.2f" y="%.1f" width="%.2f" height="%d" fill="%s" '
+                     'fill-opacity="0.9"><title>%s %s-%s</title></rect>'
+                     % (a, y, gw, h, col, html.escape(gid), format(gb, ","), format(ge, ",")))
+        elif st == "-":
+            o.append('<path d="M%.2f %.1f L%.2f %.1f L%.2f %.1f L%.2f %.1f L%.2f %.1f Z" '
+                     'fill="%s" fill-opacity="0.9"><title>%s %s-%s (-)</title></path>'
+                     % (a, y + h / 2.0, a + tip, y, b, y, b, y + h, a + tip, y + h, col,
+                        html.escape(gid), format(gb, ","), format(ge, ",")))
+        else:
+            o.append('<path d="M%.2f %.1f L%.2f %.1f L%.2f %.1f L%.2f %.1f L%.2f %.1f Z" '
+                     'fill="%s" fill-opacity="0.9"><title>%s %s-%s (+)</title></path>'
+                     % (a, y, b - tip, y, b, y + h / 2.0, b - tip, y + h, a, y + h, col,
+                        html.escape(gid), format(gb, ","), format(ge, ",")))
+    return o
+
+
+def busco_strip(gs, busco, beg, end, x0, w, y, nbin=48):
+    """BUSCO density across the locus, as a bin strip.
+
+    Single-copy orthologues are the conserved-core proxy this project uses; a Starship sitting in
+    a BUSCO desert is the signal. Drawn as DENSITY PER BIN with the bin width stated, because a
+    density whose window is unstated is not comparable to any other density -- the window a feature
+    fills is part mechanical.
+    """
+    if not busco:
+        return []
+    span = max(end - beg, 1)
+    hits = [0] * nbin
+    for gb, ge, st, gid in gs:
+        if gid not in busco:
+            continue
+        i = min(nbin - 1, max(0, int(nbin * ((gb + ge) / 2.0 - beg) / span)))
+        hits[i] += 1
+    mx = max(hits) or 1
+    o = []
+    bw = w / float(nbin)
+    for i, v in enumerate(hits):
+        o.append('<rect x="%.2f" y="%.1f" width="%.2f" height="6" fill="%s" fill-opacity="%.2f">'
+                 '<title>%d BUSCO gene(s) in this bin</title></rect>'
+                 % (x0 + i * bw, y, bw + 0.4, INK, 0.10 + 0.85 * v / mx, v))
+    return o
+
+
 def read_viz(path):
     """relocate's own .relocate.viz.bed: contig, start, end, name, type, strand, group.
 
@@ -309,7 +407,7 @@ def read_viz(path):
     return out
 
 
-def panel_anatomy(rows, viz):
+def panel_anatomy(rows, viz, gff=None, busco=None):
     """The comparative locus view: source element and every target locus, drawn to one scale.
 
     This is what relocate MEASURES, drawn as what it is. The lane summary above answers "what was
@@ -325,12 +423,18 @@ def panel_anatomy(rows, viz):
     unmeasured side look identical to a measured one -- the same "fill means measured" rule the
     lanes use, applied to the flanks.
     """
+    gff = gff or {}
+    busco = busco or set()
     by_cap = defaultdict(list)
     for r in rows:
         by_cap[r["captainID"]].append(r)
     P = []
     A = P.append
     A('<div class="panel"><h2>Locus anatomy &mdash; source and every target, on one scale</h2>')
+    if not gff:
+        A('<p class="note"><b>No gene models supplied</b> (<code>--gff</code>), so loci are drawn '
+          'as spans without their genes. relocate emits boundaries, never genes &mdash; gene '
+          'models come from your own annotation. This is a missing input, not an empty locus.</p>')
     A('<p class="note">Flank bars are drawn from <b>what aligned</b> (<code>flankAln</code>), not '
       'from the window that was searched: a window is what relocate looked at, an alignment is '
       'what it found. Colour is the flank\'s identity where measured. All loci of a captain share '
@@ -360,7 +464,7 @@ def panel_anatomy(rows, viz):
         o = []
         caps = viz.get(cap, [])
 
-        def track(y, label, sub, beg, end, colour, measured, capmark=None, tag=""):
+        def track(y, label, sub, beg, end, colour, measured, capmark=None, tag="", ctg=None):
             w = max(sc(end - beg), 3)
             o.append('<text class="who2" x="0" y="%.1f">%s</text>' % (y + 11, html.escape(label)))
             o.append('<text class="ctg2" x="0" y="%.1f">%s</text>' % (y + 22, html.escape(sub)))
@@ -370,6 +474,10 @@ def panel_anatomy(rows, viz):
             else:
                 o.append('<rect x="%.1f" y="%.1f" width="%.1f" height="13" rx="3" fill="none" '
                          'stroke="%s" stroke-dasharray="3 3"/>' % (L, y + 4, w, UNMEASURED))
+            if ctg is not None and gff:
+                gs = genes_in(gff, ctg, beg, end)
+                o.extend(arrows(gs, beg, end, L, w, y + 5))
+                o.extend(busco_strip(gs, busco, beg, end, L, w, y + 17))
             if capmark is not None and end > beg:
                 cx = L + sc(max(min(capmark - beg, end - beg), 0))
                 o.append('<rect x="%.1f" y="%.1f" width="4" height="19" fill="%s"><title>captain'
@@ -386,7 +494,7 @@ def panel_anatomy(rows, viz):
         cappos = next((c["beg"] for c in caps if c["kind"] == "cap"
                        and c["grp"].endswith("|src")), None)
         track(y, r0.get("srcGenome", "source"), r0.get("srcContig", ""), srcb, srce,
-              INK, True, cappos, "source element")
+              INK, True, cappos, "source element", r0.get("srcContig"))
         y += ROW + GAP
         for r in rs:
             call = r.get("elementCall") or r.get("siteCall") or "?"
@@ -402,7 +510,7 @@ def panel_anatomy(rows, viz):
                                             "" if pid is None else " @ %.2f%%" % pid))
             track(y, r["tgtGenome"], r["tgtContig"], tb, te,
                   CALL_COLOUR.get(call, UNMEASURED), bool(mL and mR), gcap,
-                  call + "  \u00b7  flanks " + " / ".join(bits))
+                  call + "  \u00b7  flanks " + " / ".join(bits), r.get("tgtContig"))
             y += ROW + GAP
         A('<div class="anat"><div class="anathead"><span class="capid">%s</span>'
           '<span class="meta">%d comparison%s</span></div>'
@@ -421,7 +529,7 @@ def panel_anatomy(rows, viz):
     return "".join(P)
 
 
-def build(rows, title, truth_n=None, viz=None):
+def build(rows, title, truth_n=None, viz=None, gff=None, busco=None):
     viz = viz or {}
     by_cap = defaultdict(list)
     for r in rows:
@@ -474,7 +582,7 @@ def build(rows, title, truth_n=None, viz=None):
       'for a called one.</p></div>')
 
     A(panel_locations(rows, by_cap))
-    A(panel_anatomy(rows, viz))
+    A(panel_anatomy(rows, viz, gff, busco))
     A(panel_flanks(rows))
 
     # ---- per captain
@@ -648,7 +756,7 @@ def _safe(x):
     return re.sub(r"[^A-Za-z0-9._-]", "_", str(x))
 
 
-def write_site(rows, outdir, viz, title, hdr):
+def write_site(rows, outdir, viz, title, hdr, gff=None, busco=None):
     """Multi-page: an index that ranks, a page per source genome, a page per captain.
 
     One page does not survive a corpus run -- 157,253 rows in a single document is unusable, and
@@ -684,7 +792,7 @@ def write_site(rows, outdir, viz, title, hdr):
                  % (html.escape(cap), len(rs), "" if len(rs) == 1 else "s",
                     len({r["tgtGenome"] for r in rs}),
                     "" if len({r["tgtGenome"] for r in rs}) == 1 else "s"))
-        P.append(panel_anatomy(rs, viz))
+        P.append(panel_anatomy(rs, viz, gff, busco))
         P.append(panel_flanks(rs))
         P.append('<div class="panel"><h2>Every field, per comparison &mdash; click a row</h2>')
         P.append(ctrl())
@@ -747,7 +855,7 @@ def write_site(rows, outdir, viz, title, hdr):
     P.append('<p class="sub">%d comparisons &middot; %d captains &middot; %d query genomes '
              '&middot; %d target genomes</p>'
              % (len(rows), len(by_cap), len(by_src), len({r["tgtGenome"] for r in rows})))
-    P.append(build(rows, title, None, viz))
+    P.append(build(rows, title, None, viz, gff, busco))
     P.append('<div class="panel"><h2>Query genomes</h2><table><thead><tr>'
              '<th class="s" onclick="rlSort(this)">genome</th>'
              '<th class="s" onclick="rlSort(this)">captains</th>'
@@ -772,6 +880,13 @@ def main():
                          "instead of one page. One document does not survive a corpus run.")
     ap.add_argument("--truth", default=None, help="curated boundaries, counted in the footer only")
     ap.add_argument("--viz", default=None, help=".relocate.viz.bed; adds the captain landmark. Defaults to the sibling of <prefix>.relocate.stats")
+    ap.add_argument("--gff", default=None,
+                    help="gene models (GFF3 or BED) for the loci. relocate emits BOUNDARIES, never "
+                         "genes -- this is your own annotation, the same one starfish needs "
+                         "upstream. Optional; absence is stated on the page.")
+    ap.add_argument("--busco", default=None,
+                    help="one BUSCO gene id per line (or a full_table.tsv); ids are matched "
+                         "against the gff. Draws a per-locus density strip.")
     a = ap.parse_args()
     rows, hdr = read_stats(a.stats)
     if not rows:
@@ -782,12 +897,25 @@ def main():
         truth_n = sum(1 for l in open(a.truth) if l.strip() and not l.startswith("#"))
     title = os.path.basename(a.stats).replace(".relocate.stats", "")
     viz = read_viz(a.viz or a.stats.replace(".relocate.stats", ".relocate.viz.bed"))
+    gff = read_gff(a.gff)
+    busco = set()
+    if a.busco and os.path.exists(a.busco):
+        for line in open(a.busco):
+            if line.startswith("#"):
+                continue
+            f = line.rstrip("\n").split("\t")
+            # full_table.tsv has the gene id in col 3 for Complete/Duplicated; a bare list has it
+            # in col 0. Both are accepted; a row naming no gene contributes nothing rather than a
+            # blank id that would match every unnamed gene.
+            gid = f[2] if len(f) > 2 and f[1] in ("Complete", "Duplicated") else f[0]
+            if gid and gid not in ("Missing", "Fragmented"):
+                busco.add(gid)
     if a.outdir:
-        nf = write_site(rows, a.outdir, viz, "relocate — %s" % title, hdr)
+        nf = write_site(rows, a.outdir, viz, "relocate — %s" % title, hdr, gff, busco)
         print("wrote %d pages to %s/  (%d rows, %d columns read by name)"
               % (nf, a.outdir, len(rows), len(hdr)))
         return
-    body = build(rows, "relocate — %s" % title, truth_n, viz)
+    body = build(rows, "relocate — %s" % title, truth_n, viz, gff, busco)
     out = a.out or (a.stats.replace(".relocate.stats", "") + ".relocate.html")
     with open(out, "w") as fh:
         fh.write("<!doctype html><html lang=en><head><meta charset=utf-8>"
