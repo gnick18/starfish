@@ -31,6 +31,7 @@ set -uo pipefail
 REF=${1:-HEAD}
 FIXDIR=${2:-proto/syn3}
 HIST=${3:-aux/relocate_regress.tsv}
+LEN=${4:-15000-150000}   # see the --length note at the run line; the default is fixture-scaled
 FORK=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$FORK" || exit 2
 
@@ -57,8 +58,17 @@ NCASE=0
 for c in $CASES; do
 	[ -s "$FIXDIR/${c}.assembly.tsv" ] || continue
 	NCASE=$((NCASE+1))
+	# --length MUST BE SCALED TO THE FIXTURE. The synthetic contigs are 460,000 bp and the
+	# default --length max is 800,000, so the adaptive tiling runs off the end of every contig
+	# and every walk dies at contig_edge -> UNSCORABLE before reaching any code under test.
+	# That is not a low score, it is a NULL TEST: the first run of this harness scored eight
+	# commits spanning FLANK_UNTESTABLE, --minelsewhere, the 4a bound and the verdict-leak fix
+	# and returned byte-identical results for all eight (recall 0.333, same detail string).
+	# A regression harness that cannot see a regression is worse than none, because its output
+	# looks measured. Element is 60,000 bp at offset 200,001, so 150,000 keeps the walk inside
+	# the contig with room for both flanks.
 	( cd "$FIXDIR" && perl -I "$FORK/lib" "$BIN" -a "${c}.assembly.tsv" -d "${c}_db" \
-	    -b "${c}.captains.bed" -i tyr -x "$c" -o "$OUT" ) > "$OUT/${c}.log" 2>&1
+	    -b "${c}.captains.bed" -i tyr -x "$c" -o "$OUT" --length "$LEN" ) > "$OUT/${c}.log" 2>&1
 done
 [ "$NCASE" -eq 0 ] && { echo "[FATAL] no runnable cases in $FIXDIR -- an empty benchmark is not a pass" >&2; exit 7; }
 
