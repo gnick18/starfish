@@ -115,6 +115,11 @@ CREATE TABLE IF NOT EXISTS element (
   -- read as element size. Deliberately NOT called machinery_extent_bp any more -- that name was
   -- right for one element set and would be a lie for the next.
   span_bp         INTEGER,
+  -- Per-element trust in the span, WITHIN a resolved set. boundary_resolved is a property of the
+  -- SET; this is the property of the row. 841 of 5,438 boundary-evidenced elements are
+  -- host_extended_likely/risk -- the walk may have run past the element into host sequence -- and
+  -- presenting those beside 'measured' as one class would launder 15.5% of the set.
+  span_confidence TEXT,
   PRIMARY KEY (element_set_id, element_id)
 );
 CREATE TABLE IF NOT EXISTS membership (
@@ -244,8 +249,8 @@ def cmd_build(a):
                 (a.element_set, a.boundary_method, 1 if a.boundary_resolved else 0,
                  os.path.basename(a.elements), sha12(a.elements), len(elems),
                  a.snapshot_date, a.set_notes))
-    con.executemany("INSERT OR REPLACE INTO element VALUES (?,?,?,?,?,?,?)",
-                    [(a.element_set, e) + elems[e] for e in sorted(memb)])
+    con.executemany("INSERT OR REPLACE INTO element VALUES (?,?,?,?,?,?,?,?)",
+                    [(a.element_set, e) + elems[e] + (None,) for e in sorted(memb)])
 
     con.execute("INSERT OR REPLACE INTO assignment VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (a.assignment, a.element_set, a.method, a.k, a.threshold, a.inflation, a.measure,
@@ -315,6 +320,174 @@ def cmd_build(a):
     if n_single:
         sys.stderr.write("[hapdb] %d of %d are singletons (no pairs, so coherence is inapplicable "
                          "-- reported separately, never as a pass)\n" % (n_single, len(rows)))
+    con.close()
+
+
+def cmd_load_boundary(a):
+    """Load a boundary_elements.tsv as a boundary-RESOLVED element set plus its evidence.
+
+    This is the input the element_set design exists for: same loci, different spans, because these
+    extents come from relocate/insert walks rather than from min/max over detected machinery genes.
+    Loading it beside the machinery set is what makes "was that haplotype an artifact of unresolved
+    boundaries?" a query.
+
+    Evidence is written CAPTAIN-KEYED. The captain is an hmmsearch gene call, so these rows carry
+    across a re-boundarying by id -- unlike element-keyed rows, which need a coordinate-overlap
+    join. Neither survives a re-annotation.
+    """
+    con = sqlite3.connect(a.db)
+    con.executescript(SCHEMA)
+    rows, hdr = [], None
+    with open(a.boundary_elements) as fh:
+        for line in fh:
+            f = line.rstrip("\n").split("\t")
+            if hdr is None:
+                hdr = f
+                continue
+            rows.append(dict(zip(hdr, f)))
+    need = ["captain", "contig", "begin", "end", "evidence", "quality", "extent_confidence"]
+    missing = [c for c in need if c not in hdr]
+    if missing:
+        sys.exit("FATAL: %s lacks column(s): %s" % (a.boundary_elements, ", ".join(missing)))
+
+    o2s = {}
+    for f in read_tsv(a.ome2species, 2):
+        sp = f[1].strip()
+        o2s[f[0]] = (sp, sp.split("_")[0] if sp else None)
+
+    elems, ev, omes = {}, [], set()
+    for r in rows:
+        ctg, bg, en = r["contig"], r["begin"], r["end"]
+        ome = ctg.split("_")[0]
+        eid = "%s_%s" % (ctg, bg)
+        try:
+            span = int(en) - int(bg)
+        except ValueError:
+            span = None
+        elems[eid] = (ome, ctg, bg, en, span, r["extent_confidence"])
+        omes.add(ome)
+        ev.append((a.element_set, "captain", r["captain"], eid, r["evidence"],
+                   r["quality"], r["extent_confidence"],
+                   "n_captains_at_locus=%s;evidence_class=%s"
+                   % (r.get("n_captains_at_locus", ""), r.get("evidence_class", ""))))
+
+    con.executemany("INSERT OR IGNORE INTO ome(ome,species,genus) VALUES (?,?,?)",
+                    [(o, o2s.get(o, (None, None))[0], o2s.get(o, (None, None))[1])
+                     for o in sorted(omes)])
+    con.execute("INSERT OR REPLACE INTO element_set VALUES (?,?,?,?,?,?,?,?)",
+                (a.element_set, "relocate_boundary", 1, os.path.basename(a.boundary_elements),
+                 sha12(a.boundary_elements), len(elems), a.snapshot_date, a.set_notes))
+    con.executemany("INSERT OR REPLACE INTO element VALUES (?,?,?,?,?,?,?,?)",
+                    [(a.element_set, e) + elems[e] for e in sorted(elems)])
+    con.execute("DELETE FROM evidence WHERE element_set_id=?", (a.element_set,))
+    con.executemany("INSERT INTO evidence VALUES (?,?,?,?,?,?,?,?)", ev)
+    con.commit()
+
+    from collections import Counter
+    kinds = Counter(r["evidence"] for r in rows)
+    conf = Counter(r["extent_confidence"] for r in rows)
+    sys.stderr.write("[hapdb] element set %s: %s elements, %s omes, boundaries RESOLVED\n"
+                     % (a.element_set, format(len(elems), ","), format(len(omes), ",")))
+    sys.stderr.write("[hapdb]   evidence: %s\n"
+                     % ", ".join("%s=%s" % (k, format(v, ",")) for k, v in kinds.most_common()))
+    risky = sum(v for k, v in conf.items() if k != "measured")
+    sys.stderr.write("[hapdb]   extent confidence: %s\n"
+                     % ", ".join("%s=%s" % (k, format(v, ",")) for k, v in conf.most_common()))
+    if risky:
+        sys.stderr.write("[hapdb]   NOTE %s of %s spans (%.1f%%) are NOT 'measured' -- the walk may "
+                         "have run into host sequence. Resolved is a SET property; these rows are "
+                         "individually less trustworthy and are kept distinct.\n"
+                         % (format(risky, ","), format(len(rows), ","),
+                            100.0 * risky / max(len(rows), 1)))
+    con.close()
+
+
+def cmd_compare_sets(a):
+    """Overlap-join two element sets on coordinates and report how far their spans disagree.
+
+    THIS IS THE QUERY THE element_set DESIGN EXISTS FOR. "Was that haplotype an artifact of
+    unresolved boundaries?" is unanswerable if the re-run overwrote the old set; with both present
+    it is arithmetic.
+
+    COORDINATE OVERLAP, NEVER AN ID JOIN. element_id encodes ome_contig_START and the whole point
+    of a new boundary set is that starts move -- so an id join would drop precisely the elements
+    whose boundaries changed, which is the population being measured. It would look like it worked.
+
+    Multiplicity is REPORTED, not silently collapsed: one element can overlap several in the other
+    set, and a 1:many pair is a different observation from a 1:1 pair.
+    """
+    from collections import defaultdict
+    con = sqlite3.connect(a.db)
+    meta = {}
+    for es in (a.set_a, a.set_b):
+        r = con.execute("SELECT boundary_method,boundary_resolved,n_elements FROM element_set "
+                        "WHERE element_set_id=?", (es,)).fetchone()
+        if not r:
+            sys.exit("FATAL: element set %s is not in %s" % (es, a.db))
+        meta[es] = r
+
+    def load(es):
+        d = defaultdict(list)
+        for eid, ctg, st, en, sp, cf in con.execute(
+                "SELECT element_id,contig,start,end,span_bp,span_confidence FROM element "
+                "WHERE element_set_id=?", (es,)):
+            try:
+                st, en = int(st), int(en)
+            except (TypeError, ValueError):
+                continue
+            d[ctg].append((st, en, eid, sp, cf))
+        return d
+    A, B = load(a.set_a), load(a.set_b)
+
+    pairs, na, nb = [], defaultdict(int), defaultdict(int)
+    for ctg in set(A) & set(B):
+        for as_, ae, aid, asp, acf in A[ctg]:
+            for bs, be, bid, bsp, bcf in B[ctg]:
+                if as_ < be and bs < ae and asp and bsp:
+                    pairs.append((asp, bsp, bcf or acf))
+                    na[aid] += 1
+                    nb[bid] += 1
+    print("%s (%s, boundaries %s, %s elements)" %
+          (a.set_a, meta[a.set_a][0], "RESOLVED" if meta[a.set_a][1] else "NOT resolved",
+           format(meta[a.set_a][2], ",")))
+    print("%s (%s, boundaries %s, %s elements)" %
+          (a.set_b, meta[a.set_b][0], "RESOLVED" if meta[a.set_b][1] else "NOT resolved",
+           format(meta[a.set_b][2], ",")))
+    if not pairs:
+        sys.exit("\nNo overlapping loci. That is a finding, not an empty result -- check that the "
+                 "two sets use the same contig naming before concluding they are disjoint.")
+    print("\noverlapping locus pairs: %s   (1:1 for %s of %s A-elements, %s of %s B-elements)"
+          % (format(len(pairs), ","),
+             format(sum(1 for v in na.values() if v == 1), ","), format(len(na), ","),
+             format(sum(1 for v in nb.values() if v == 1), ","), format(len(nb), ",")))
+
+    q = lambda arr, p: arr[int(p * (len(arr) - 1))]
+
+    def block(sub, label):
+        if not sub:
+            print("  %-24s (none)" % label)
+            return
+        r = sorted(max(x, y) / max(min(x, y), 1) for x, y, _ in sub)
+        d = sorted(y - x for x, y, _ in sub)
+        big = sum(1 for x, y, _ in sub if y > x)
+        print("  %-24s n=%-6s ratio med %6.2f  p90 %7.2f | B larger %5.1f%% | median delta %+11s bp"
+              % (label, format(len(sub), ","), q(r, .5), q(r, .9),
+                 100.0 * big / len(sub), format(q(d, .5), ",")))
+
+    print("\nSPAN DISAGREEMENT, same locus")
+    block(pairs, "all")
+    confs = sorted({p[2] for p in pairs if p[2]})
+    for c in confs:
+        block([p for p in pairs if p[2] == c], "span_confidence=%s" % c)
+    r = sorted(max(x, y) / max(min(x, y), 1) for x, y, _ in pairs)
+    print()
+    for thr in (1.1, 1.5, 2.0, 5.0, 10.0):
+        n = sum(1 for x in r if x >= thr)
+        print("  differ by >= %5.1fx : %6s of %s (%.1f%%)"
+              % (thr, format(n, ","), format(len(r), ","), 100.0 * n / len(r)))
+    print("\n  A span that differs by 2x on the SAME LOCUS is not a small correction: every "
+          "within-haplotype\n  similarity computed on the unresolved set is divided by a union "
+          "that moves with it.")
     con.close()
 
 
@@ -472,6 +645,21 @@ def main():
     b.add_argument("--source", default="shipped", choices=["shipped", "local"])
     b.add_argument("--notes", default=None)
     b.set_defaults(fn=cmd_build)
+
+    lb = sub.add_parser("load-boundary")
+    lb.add_argument("--db", required=True)
+    lb.add_argument("--boundary-elements", required=True, dest="boundary_elements")
+    lb.add_argument("--ome2species", required=True)
+    lb.add_argument("--element-set", required=True, dest="element_set")
+    lb.add_argument("--snapshot-date", dest="snapshot_date", default=None)
+    lb.add_argument("--set-notes", dest="set_notes", default=None)
+    lb.set_defaults(fn=cmd_load_boundary)
+
+    cs = sub.add_parser("compare-sets")
+    cs.add_argument("--db", required=True)
+    cs.add_argument("--set-a", required=True, dest="set_a")
+    cs.add_argument("--set-b", required=True, dest="set_b")
+    cs.set_defaults(fn=cmd_compare_sets)
 
     r = sub.add_parser("report")
     r.add_argument("--db", required=True)
