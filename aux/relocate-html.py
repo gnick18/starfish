@@ -382,6 +382,88 @@ def busco_strip(gs, busco, beg, end, x0, w, y, nbin=48):
     return o
 
 
+def read_groups(path):
+    """gene id -> group id. Two accepted shapes, because two exist in this project:
+
+      * a 2-column tsv (geneID, groupID) -- e.g. orthogroups, or eggNOG OGs pulled from
+        examples/ann/*.emapper.annotations;
+      * master_starfish.tsv, where `overlap_gene` is the gene and `target_id` is the HMM reference
+        it hit -- genes hitting the same reference are homologous by that criterion.
+
+    THE CRITERION IS RECORDED, NOT ASSUMED. "Same orthogroup" and "same HMM target" are different
+    claims of different strength, and a ribbon drawn from either looks identical. The page names
+    which one produced it.
+    """
+    g, kind = {}, None
+    if not path or not os.path.exists(path):
+        return g, kind
+    with open(path) as fh:
+        first = fh.readline().rstrip("\n").split("\t")
+        cols = {c: i for i, c in enumerate(first)}
+        if "overlap_gene" in cols and "target_id" in cols:
+            kind = "same HMM reference (master_starfish target_id)"
+            gi, ti = cols["overlap_gene"], cols["target_id"]
+            for line in fh:
+                f = line.rstrip("\n").split("\t")
+                if len(f) > max(gi, ti) and f[gi] not in ("", "."):
+                    g[f[gi]] = f[ti]
+        else:
+            kind = "same group (2-column table)"
+            if len(first) >= 2 and first[0].lower() not in ("gene", "geneid", "#gene"):
+                g[first[0]] = first[1]
+            for line in fh:
+                f = line.rstrip("\n").split("\t")
+                if len(f) >= 2 and f[0]:
+                    g[f[0]] = f[1]
+    return g, kind
+
+
+def ribbons(gsA, begA, endA, yA, gsB, begB, endB, yB, x0, w, groups, minrun=3):
+    """Link genes shared between two stacked loci, and shade co-linear RUNS.
+
+    This is the half of the ClusterBlast shape the anatomy panel was missing: the tracks showed
+    what the loci ARE, nothing showed what they SHARE. A ribbon is one shared group; a shaded band
+    is >= minrun consecutive shared genes in the SAME ORDER on both loci, which is synteny rather
+    than mere co-occurrence.
+
+    ORDER IS CHECKED, NOT ASSUMED. Two loci can share every gene and share no synteny -- that is
+    precisely the rearrangement case this project cares about, so a run is only shaded when the
+    rank order agrees. Shading co-occurrence would erase the distinction it exists to show.
+    """
+    if not groups:
+        return [], 0, 0
+    ia = [(i, groups.get(g[3])) for i, g in enumerate(gsA)]
+    ib = {groups.get(g[3]): j for j, g in enumerate(gsB) if groups.get(g[3])}
+    spanA, spanB = max(endA - begA, 1), max(endB - begB, 1)
+    xa = lambda g: x0 + w * ((g[0] + g[1]) / 2.0 - begA) / spanA
+    xb = lambda g: x0 + w * ((g[0] + g[1]) / 2.0 - begB) / spanB
+    pairs = [(i, ib[gid]) for i, gid in ia if gid and gid in ib]
+    o, runs = [], []
+    cur = []
+    for k, (i, j) in enumerate(pairs):
+        if cur and i == cur[-1][0] + 1 and j == cur[-1][1] + 1:
+            cur.append((i, j))
+        else:
+            if len(cur) >= minrun:
+                runs.append(cur)
+            cur = [(i, j)]
+    if len(cur) >= minrun:
+        runs.append(cur)
+    for run in runs:
+        a0, a1 = xa(gsA[run[0][0]]), xa(gsA[run[-1][0]])
+        b0, b1 = xb(gsB[run[0][1]]), xb(gsB[run[-1][1]])
+        o.append('<path d="M%.1f %.1f L%.1f %.1f L%.1f %.1f L%.1f %.1f Z" fill="%s" '
+                 'fill-opacity="0.16"><title>syntenic run: %d consecutive shared genes, same order'
+                 '</title></path>' % (a0, yA, a1, yA, b1, yB, b0, yB, CALL_COLOUR["DIFFERENT_SITE"],
+                                      len(run)))
+    for i, j in pairs:
+        o.append('<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="%s" stroke-width="0.9" '
+                 'opacity="0.45"><title>%s &harr; %s</title></line>'
+                 % (xa(gsA[i]), yA, xb(gsB[j]), yB, MUTED,
+                    html.escape(gsA[i][3]), html.escape(gsB[j][3])))
+    return o, len(pairs), sum(len(r) for r in runs)
+
+
 def read_viz(path):
     """relocate's own .relocate.viz.bed: contig, start, end, name, type, strand, group.
 
@@ -407,7 +489,7 @@ def read_viz(path):
     return out
 
 
-def panel_anatomy(rows, viz, gff=None, busco=None):
+def panel_anatomy(rows, viz, gff=None, busco=None, groups=None, gkind=None):
     """The comparative locus view: source element and every target locus, drawn to one scale.
 
     This is what relocate MEASURES, drawn as what it is. The lane summary above answers "what was
@@ -425,12 +507,19 @@ def panel_anatomy(rows, viz, gff=None, busco=None):
     """
     gff = gff or {}
     busco = busco or set()
+    groups = groups or {}
     by_cap = defaultdict(list)
     for r in rows:
         by_cap[r["captainID"]].append(r)
     P = []
     A = P.append
     A('<div class="panel"><h2>Locus anatomy &mdash; source and every target, on one scale</h2>')
+    if groups:
+        A('<p class="note"><b>Grey lines link genes the two loci share</b>; a shaded band is '
+          '&ge;3 consecutive shared genes <b>in the same order on both</b> &mdash; synteny, not '
+          'mere co-occurrence. Two loci can share every gene and share no synteny, which is exactly '
+          'the rearrangement case worth seeing, so order is checked rather than assumed. '
+          'Homology criterion here: <b>%s</b>.</p>' % html.escape(gkind or "unspecified"))
     if not gff:
         A('<p class="note"><b>No gene models supplied</b> (<code>--gff</code>), so loci are drawn '
           'as spans without their genes. relocate emits boundaries, never genes &mdash; gene '
@@ -478,6 +567,7 @@ def panel_anatomy(rows, viz, gff=None, busco=None):
                 gs = genes_in(gff, ctg, beg, end)
                 o.extend(arrows(gs, beg, end, L, w, y + 5))
                 o.extend(busco_strip(gs, busco, beg, end, L, w, y + 17))
+                laid.append((gs, beg, end, y + 5, w))
             if capmark is not None and end > beg:
                 cx = L + sc(max(min(capmark - beg, end - beg), 0))
                 o.append('<rect x="%.1f" y="%.1f" width="4" height="19" fill="%s"><title>captain'
@@ -488,6 +578,7 @@ def panel_anatomy(rows, viz, gff=None, busco=None):
                 o.append('<text class="bp" x="%.1f" y="%.1f">%s</text>'
                          % (L, y + 28, html.escape(tag.strip())))
 
+        laid = []
         y = 6
         r0 = rs[0]
         srcb, srce = num(r0.get("srcBegin")), num(r0.get("srcEnd"))
@@ -512,11 +603,23 @@ def panel_anatomy(rows, viz, gff=None, busco=None):
                   CALL_COLOUR.get(call, UNMEASURED), bool(mL and mR), gcap,
                   call + "  \u00b7  flanks " + " / ".join(bits), r.get("tgtContig"))
             y += ROW + GAP
+        nlink = nsyn = 0
+        if groups and len(laid) > 1:
+            src = laid[0]
+            for tgt in laid[1:]:
+                rb, npair, nrun = ribbons(src[0], src[1], src[2], src[3] + 11,
+                                          tgt[0], tgt[1], tgt[2], tgt[3],
+                                          L, min(src[4], tgt[4]), groups)
+                o = rb + o
+                nlink += npair
+                nsyn += nrun
         A('<div class="anat"><div class="anathead"><span class="capid">%s</span>'
-          '<span class="meta">%d comparison%s</span></div>'
+          '<span class="meta">%d comparison%s%s</span></div>'
           '<svg viewBox="0 0 %d %d" width="%d" height="%d" role="img" aria-label="locus anatomy '
           'for %s">%s</svg></div>'
-          % (html.escape(cap), len(rs), "" if len(rs) == 1 else "s", W, H, W, H,
+          % (html.escape(cap), len(rs), "" if len(rs) == 1 else "s",
+             (" &middot; %d gene link%s, %d in syntenic runs" % (nlink, "" if nlink == 1 else "s",
+              nsyn)) if groups else "", W, H, W, H,
              html.escape(cap), "".join(o)))
     if not shown:
         A('<p class="note"><b>No locus coordinates in this run.</b> Nothing is drawn rather than '
@@ -529,7 +632,7 @@ def panel_anatomy(rows, viz, gff=None, busco=None):
     return "".join(P)
 
 
-def build(rows, title, truth_n=None, viz=None, gff=None, busco=None):
+def build(rows, title, truth_n=None, viz=None, gff=None, busco=None, groups=None, gkind=None):
     viz = viz or {}
     by_cap = defaultdict(list)
     for r in rows:
@@ -582,7 +685,7 @@ def build(rows, title, truth_n=None, viz=None, gff=None, busco=None):
       'for a called one.</p></div>')
 
     A(panel_locations(rows, by_cap))
-    A(panel_anatomy(rows, viz, gff, busco))
+    A(panel_anatomy(rows, viz, gff, busco, groups, gkind))
     A(panel_flanks(rows))
 
     # ---- per captain
@@ -756,7 +859,7 @@ def _safe(x):
     return re.sub(r"[^A-Za-z0-9._-]", "_", str(x))
 
 
-def write_site(rows, outdir, viz, title, hdr, gff=None, busco=None):
+def write_site(rows, outdir, viz, title, hdr, gff=None, busco=None, groups=None, gkind=None):
     """Multi-page: an index that ranks, a page per source genome, a page per captain.
 
     One page does not survive a corpus run -- 157,253 rows in a single document is unusable, and
@@ -792,7 +895,7 @@ def write_site(rows, outdir, viz, title, hdr, gff=None, busco=None):
                  % (html.escape(cap), len(rs), "" if len(rs) == 1 else "s",
                     len({r["tgtGenome"] for r in rs}),
                     "" if len({r["tgtGenome"] for r in rs}) == 1 else "s"))
-        P.append(panel_anatomy(rs, viz, gff, busco))
+        P.append(panel_anatomy(rs, viz, gff, busco, groups, gkind))
         P.append(panel_flanks(rs))
         P.append('<div class="panel"><h2>Every field, per comparison &mdash; click a row</h2>')
         P.append(ctrl())
@@ -855,7 +958,7 @@ def write_site(rows, outdir, viz, title, hdr, gff=None, busco=None):
     P.append('<p class="sub">%d comparisons &middot; %d captains &middot; %d query genomes '
              '&middot; %d target genomes</p>'
              % (len(rows), len(by_cap), len(by_src), len({r["tgtGenome"] for r in rows})))
-    P.append(build(rows, title, None, viz, gff, busco))
+    P.append(build(rows, title, None, viz, gff, busco, groups, gkind))
     P.append('<div class="panel"><h2>Query genomes</h2><table><thead><tr>'
              '<th class="s" onclick="rlSort(this)">genome</th>'
              '<th class="s" onclick="rlSort(this)">captains</th>'
@@ -884,6 +987,11 @@ def main():
                     help="gene models (GFF3 or BED) for the loci. relocate emits BOUNDARIES, never "
                          "genes -- this is your own annotation, the same one starfish needs "
                          "upstream. Optional; absence is stated on the page.")
+    ap.add_argument("--groups", default=None,
+                    help="gene homology for the link ribbons: a 2-column tsv (geneID, groupID) or "
+                         "master_starfish.tsv (overlap_gene/target_id). The criterion is printed "
+                         "on the page -- 'same orthogroup' and 'same HMM target' are different "
+                         "claims and a ribbon from either looks identical.")
     ap.add_argument("--busco", default=None,
                     help="one BUSCO gene id per line (or a full_table.tsv); ids are matched "
                          "against the gff. Draws a per-locus density strip.")
@@ -898,6 +1006,7 @@ def main():
     title = os.path.basename(a.stats).replace(".relocate.stats", "")
     viz = read_viz(a.viz or a.stats.replace(".relocate.stats", ".relocate.viz.bed"))
     gff = read_gff(a.gff)
+    groups, gkind = read_groups(a.groups)
     busco = set()
     if a.busco and os.path.exists(a.busco):
         for line in open(a.busco):
@@ -911,11 +1020,11 @@ def main():
             if gid and gid not in ("Missing", "Fragmented"):
                 busco.add(gid)
     if a.outdir:
-        nf = write_site(rows, a.outdir, viz, "relocate — %s" % title, hdr, gff, busco)
+        nf = write_site(rows, a.outdir, viz, "relocate — %s" % title, hdr, gff, busco, groups, gkind)
         print("wrote %d pages to %s/  (%d rows, %d columns read by name)"
               % (nf, a.outdir, len(rows), len(hdr)))
         return
-    body = build(rows, "relocate — %s" % title, truth_n, viz, gff, busco)
+    body = build(rows, "relocate — %s" % title, truth_n, viz, gff, busco, groups, gkind)
     out = a.out or (a.stats.replace(".relocate.stats", "") + ".relocate.html")
     with open(out, "w") as fh:
         fh.write("<!doctype html><html lang=en><head><meta charset=utf-8>"
