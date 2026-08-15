@@ -34,6 +34,7 @@ import html
 import json
 import math
 import os
+import re
 import sys
 from collections import Counter, defaultdict
 
@@ -582,11 +583,193 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:%(muted)s;
 """ % dict(surface=SURFACE, ink=INK, muted=MUTED, grid=GRID, unmeasured=UNMEASURED)
 
 
+# --------------------------------------------------------------------------- multi-page site
+#
+# THE ONE RULE THE INTERACTIVITY MUST NOT BREAK: A FILTER MUST STATE ITS OWN DENOMINATOR.
+#
+# relocate's honest output is mostly non-calls -- 60.1% of the production corpus is UNSCORABLE, and
+# a comparison that resolved nothing is a question never answered, not a negative result. A default
+# filter that hid those would turn a tool which reports its denominator into one that appears to
+# succeed on everything it shows. So: nothing is hidden by default, every filter prints
+# "showing N of M", and the hidden count is rendered in the same line rather than implied by an
+# absence. This is the same failure shape as a success-only output channel.
+
+SITE_JS = """
+function rlFilter(){
+  var call=document.getElementById('fCall').value, tier=document.getElementById('fTier').value;
+  var rows=document.querySelectorAll('tr[data-call]'), shown=0, total=rows.length;
+  rows.forEach(function(r){
+    var ok=(call==='*'||r.dataset.call===call)&&(tier==='*'||r.dataset.tier===tier);
+    r.style.display=ok?'':'none'; if(ok)shown++;
+  });
+  var hid=total-shown;
+  document.getElementById('fCount').innerHTML='showing <b>'+shown+'</b> of '+total+
+    (hid?' \\u00b7 <b>'+hid+' hidden by this filter</b>':' \\u00b7 nothing hidden');
+}
+function rlSort(th){
+  var t=th.closest('table'), i=[].indexOf.call(th.parentNode.children,th);
+  var dir=th.dataset.dir==='a'?-1:1; th.dataset.dir=dir===1?'a':'d';
+  var body=t.tBodies[0], rs=[].slice.call(body.rows);
+  rs.sort(function(x,y){
+    var a=x.cells[i].dataset.v!==undefined?+x.cells[i].dataset.v:x.cells[i].innerText;
+    var b=y.cells[i].dataset.v!==undefined?+y.cells[i].dataset.v:y.cells[i].innerText;
+    return (a<b?-1:a>b?1:0)*dir;
+  });
+  rs.forEach(function(r){body.appendChild(r);});
+}
+function rlToggle(id){
+  var e=document.getElementById(id); e.style.display = e.style.display==='table-row'?'none':'table-row';
+}
+"""
+
+SITE_CSS = """
+.nav{font-size:12px;margin:0 0 14px}
+.nav a{color:#2a78d6;text-decoration:none}
+.ctrl{display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin:0 0 10px;font-size:12.5px}
+.ctrl select{font:12.5px inherit;padding:3px 6px}
+#fCount{color:#52514e}
+th.s{cursor:pointer;user-select:none}
+th.s:after{content:' \\2195';opacity:.4}
+tr.det td{background:#f7f7f5;font-size:11.5px}
+tr.det dl{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:2px 14px;margin:0}
+tr.det dt{color:#52514e;font-family:ui-monospace,Menlo,monospace;font-size:10.5px}
+tr.det dd{margin:0 0 4px;font-family:ui-monospace,Menlo,monospace}
+"""
+
+
+def _page(title, body, css_extra=""):
+    return ('<!doctype html><html lang=en><head><meta charset=utf-8>'
+            '<meta name=viewport content="width=device-width,initial-scale=1">'
+            '<title>%s</title><style>%s%s%s</style><script>%s</script></head><body>%s</body></html>'
+            % (html.escape(title), CSS, SITE_CSS, css_extra, SITE_JS, body))
+
+
+def _safe(x):
+    return re.sub(r"[^A-Za-z0-9._-]", "_", str(x))
+
+
+def write_site(rows, outdir, viz, title, hdr):
+    """Multi-page: an index that ranks, a page per source genome, a page per captain.
+
+    One page does not survive a corpus run -- 157,253 rows in a single document is unusable, and
+    the drill-down is how antiSMASH keeps a genome-scale result navigable. The hierarchy here is
+    run -> query genome -> captain -> locus, which is the order the questions are actually asked in.
+    """
+    os.makedirs(outdir, exist_ok=True)
+    by_src = defaultdict(list)
+    by_cap = defaultdict(list)
+    for r in rows:
+        by_src[r.get("srcGenome", "?")].append(r)
+        by_cap[r["captainID"]].append(r)
+
+    calls = sorted({(r.get("elementCall") or r.get("siteCall") or "?") for r in rows})
+    tiers = sorted({r.get("tier", "?") for r in rows})
+
+    def ctrl():
+        o = ['<div class="ctrl"><label>call <select id="fCall" onchange="rlFilter()">'
+             '<option value="*">all</option>']
+        o += ['<option>%s</option>' % html.escape(c) for c in calls]
+        o.append('</select></label><label>tier <select id="fTier" onchange="rlFilter()">'
+                 '<option value="*">all</option>')
+        o += ['<option>%s</option>' % html.escape(t) for t in tiers]
+        o.append('</select></label><span id="fCount"></span></div>')
+        return "".join(o)
+
+    # ---------- per captain
+    for cap, rs in by_cap.items():
+        P = ['<div class="nav"><a href="index.html">&larr; run overview</a> &middot; '
+             '<a href="genome_%s.html">%s</a></div>'
+             % (_safe(rs[0].get("srcGenome", "")), html.escape(rs[0].get("srcGenome", "")))]
+        P.append('<h1>%s</h1><p class="sub">%d comparison%s across %d target genome%s</p>'
+                 % (html.escape(cap), len(rs), "" if len(rs) == 1 else "s",
+                    len({r["tgtGenome"] for r in rs}),
+                    "" if len({r["tgtGenome"] for r in rs}) == 1 else "s"))
+        P.append(panel_anatomy(rs, viz))
+        P.append(panel_flanks(rs))
+        P.append('<div class="panel"><h2>Every field, per comparison &mdash; click a row</h2>')
+        P.append(ctrl())
+        P.append('<table><thead><tr><th class="s" onclick="rlSort(this)">target genome</th>'
+                 '<th class="s" onclick="rlSort(this)">contig</th>'
+                 '<th class="s" onclick="rlSort(this)">call</th>'
+                 '<th class="s" onclick="rlSort(this)">tier</th>'
+                 '<th class="s" onclick="rlSort(this)">span (bp)</th></tr></thead><tbody>')
+        for i, r in enumerate(rs):
+            call = r.get("elementCall") or r.get("siteCall") or "?"
+            span = max(num(r.get("tgtEnd")) - num(r.get("tgtBegin")), 0)
+            rid = "d%s_%d" % (_safe(cap), i)
+            P.append('<tr data-call="%s" data-tier="%s" onclick="rlToggle(\'%s\')" '
+                     'style="cursor:pointer"><td class="mono">%s</td><td class="mono">%s</td>'
+                     '<td>%s</td><td>%s</td><td data-v="%d">%s</td></tr>'
+                     % (html.escape(call), html.escape(r.get("tier", "?")), rid,
+                        html.escape(r["tgtGenome"]), html.escape(r["tgtContig"]),
+                        html.escape(call), html.escape(r.get("tier", "?")),
+                        span, format(span, ",")))
+            dl = "".join('<dt>%s</dt><dd>%s</dd>' % (html.escape(k), html.escape(r.get(k, "")))
+                         for k in hdr if r.get(k, "") not in ("", "."))
+            P.append('<tr class="det" id="%s" style="display:none"><td colspan="5"><dl>%s</dl>'
+                     '<p class="note">Fields empty or <code>.</code> in this row are omitted: '
+                     'they were not measured, which is not the same as zero.</p></td></tr>' % (rid, dl))
+        P.append('</tbody></table></div><script>rlFilter()</script>')
+        open(os.path.join(outdir, "cap_%s.html" % _safe(cap)), "w").write(
+            _page("%s — %s" % (cap, title), "".join(P)))
+
+    # ---------- per source genome
+    for g, rs in by_src.items():
+        caps = defaultdict(list)
+        for r in rs:
+            caps[r["captainID"]].append(r)
+        P = ['<div class="nav"><a href="index.html">&larr; run overview</a></div>']
+        P.append('<h1>%s</h1><p class="sub">%d captains &middot; %d comparisons &middot; %d target '
+                 'genomes</p>' % (html.escape(g), len(caps), len(rs),
+                                  len({r["tgtGenome"] for r in rs})))
+        P.append(panel_locations(rs, caps))
+        P.append('<div class="panel"><h2>Captains</h2><table><thead><tr>'
+                 '<th class="s" onclick="rlSort(this)">captain</th>'
+                 '<th class="s" onclick="rlSort(this)">comparisons</th>'
+                 '<th class="s" onclick="rlSort(this)">loci claimed elsewhere</th>'
+                 '<th class="s" onclick="rlSort(this)">best tier</th></tr></thead><tbody>')
+        for cap, cr in sorted(caps.items(), key=lambda kv: -len(kv[1])):
+            best = next((t for t in TIER_ORDER if any(x.get("tier") == t for x in cr)),
+                        "NOT_A_CALL")
+            elsew = len({(x["tgtGenome"], x["tgtContig"], x.get("tgtBegin")) for x in cr
+                         if (x.get("elementCall") or "") in ("DIFFERENT_SITE",
+                                                             "DIFFERENT_SITE_WEAK")})
+            P.append('<tr><td class="mono"><a href="cap_%s.html">%s</a></td>'
+                     '<td data-v="%d">%d</td><td data-v="%d">%d</td><td>%s</td></tr>'
+                     % (_safe(cap), html.escape(cap), len(cr), len(cr), elsew, elsew,
+                        html.escape(best)))
+        P.append('</tbody></table></div>')
+        open(os.path.join(outdir, "genome_%s.html" % _safe(g)), "w").write(
+            _page("%s — %s" % (g, title), "".join(P)))
+
+    # ---------- index
+    P = ['<h1>%s</h1>' % html.escape(title)]
+    P.append('<p class="sub">%d comparisons &middot; %d captains &middot; %d query genomes '
+             '&middot; %d target genomes</p>'
+             % (len(rows), len(by_cap), len(by_src), len({r["tgtGenome"] for r in rows})))
+    P.append(build(rows, title, None, viz))
+    P.append('<div class="panel"><h2>Query genomes</h2><table><thead><tr>'
+             '<th class="s" onclick="rlSort(this)">genome</th>'
+             '<th class="s" onclick="rlSort(this)">captains</th>'
+             '<th class="s" onclick="rlSort(this)">comparisons</th></tr></thead><tbody>')
+    for g, rs in sorted(by_src.items(), key=lambda kv: -len(kv[1])):
+        nc = len({r["captainID"] for r in rs})
+        P.append('<tr><td class="mono"><a href="genome_%s.html">%s</a></td>'
+                 '<td data-v="%d">%d</td><td data-v="%d">%d</td></tr>'
+                 % (_safe(g), html.escape(g), nc, nc, len(rs), len(rs)))
+    P.append('</tbody></table></div>')
+    open(os.path.join(outdir, "index.html"), "w").write(_page(title, "".join(P)))
+    return 1 + len(by_src) + len(by_cap)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("stats")
     ap.add_argument("-o", "--out", default=None)
+    ap.add_argument("--outdir", default=None,
+                    help="write a multi-page site (index + per genome + per captain) "
+                         "instead of one page. One document does not survive a corpus run.")
     ap.add_argument("--truth", default=None, help="curated boundaries, counted in the footer only")
     ap.add_argument("--viz", default=None, help=".relocate.viz.bed; adds the captain landmark. Defaults to the sibling of <prefix>.relocate.stats")
     a = ap.parse_args()
@@ -599,6 +782,11 @@ def main():
         truth_n = sum(1 for l in open(a.truth) if l.strip() and not l.startswith("#"))
     title = os.path.basename(a.stats).replace(".relocate.stats", "")
     viz = read_viz(a.viz or a.stats.replace(".relocate.stats", ".relocate.viz.bed"))
+    if a.outdir:
+        nf = write_site(rows, a.outdir, viz, "relocate — %s" % title, hdr)
+        print("wrote %d pages to %s/  (%d rows, %d columns read by name)"
+              % (nf, a.outdir, len(rows), len(hdr)))
+        return
     body = build(rows, "relocate — %s" % title, truth_n, viz)
     out = a.out or (a.stats.replace(".relocate.stats", "") + ".relocate.html")
     with open(out, "w") as fh:
