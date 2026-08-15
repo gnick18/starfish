@@ -58,7 +58,13 @@ Required, with defaults:
                            task switches to dc-megablast automatically, since
                            megablast cannot see matches there.
                            (default: 90)
---hsp               INT    min alignment length for blastn.
+--hsp               INT    min alignment length for blastn, for FLANK chunks.
+--anchorhsp         INT    min alignment length for the CAPTAIN's own chunk, which
+                           is one gene rather than a tiling window and is the
+                           presence\/presence anchor: no captain hit, no row. Applying
+                           --hsp to it made 7 of 10 'no comparable copy' captains in
+                           the hisbench fixture structurally unanswerable, their genes
+                           being 474-880 bp. (default: 300)
                            (in bp; default: 1000. do NOT lower it to chase
                            sensitivity -- measured, 500 and 300 both REDUCE
                            recovery, because permissive HSPs create spurious
@@ -244,6 +250,7 @@ main: {
 		'length=s',
 		'pid=i',
 		'hsp=i',
+		'anchorhsp=i',
 		'maxjump=i',
 		'minanchor=i',
 		'minflank=i',
@@ -265,6 +272,9 @@ main: {
 		'maxresumes=i',
 		'maxresumegap=i',
 		'joinscan=i',
+		'gapresume!',
+		'gapshifttol=i',
+		'maxgapcross=i',
 		'hop!',
 		'maxhopplaces=i',
 		'minhopconfirm=i',
@@ -294,6 +304,7 @@ main: {
 --length               $opts{'length'}
 --pid                  $opts{'pid'}
 --hsp                  $opts{'hsp'}
+--anchorhsp            $opts{'anchorhsp'}
 --maxjump              $opts{'maxjump'}
 --minanchor            $opts{'minanchor'}
 --minflank             $opts{'minflank'}
@@ -381,6 +392,54 @@ blastn                 $opts{blastopts}\n\n";
 	$datestring = localtime();
 	printf("[%s] contiguity: %d of %d genomes have <50%% of their assembly in contigs >= %d bp\n",
 	       $datestring, $nPoor, scalar keys %usable, $needLen);
+
+	# TWO NAMES, ONE ASSEMBLY. Caught in the hisbench fixture: all 275 hiscap8 contigs are
+	# byte-identical to hismis1 contigs (hismis1 carries 5 extra), so what was taken for three
+	# genomes was two. 32% of that run's rows were an assembly compared against ITSELF, and because
+	# the contig NAMES differ the self-contig guard at Blast_chunks never fires -- the run silently
+	# did what --samegenome does without being asked, and every duplicated captain counted twice.
+	#
+	# Cheap to detect, expensive to miss: a duplicate pair inflates every per-captain count, makes a
+	# fixture look better powered than it is, and hands any gap-crossing rule the easiest possible
+	# case (an identical N run at identical coordinates in source and target).
+	#
+	# Detected on CONTENT, never on size. These two totals DIFFER (32,988,475 vs 33,030,326)
+	# precisely because one carries extra contigs, so a length-only check would have missed it.
+	{
+		my %sig;
+		foreach my $contigID (keys %contigLength) {
+			my ($g) = split/\Q$opts{'separator'}\E/, $contigID;
+			my $seq = $assemblies{$g}->{$contigID};
+			next if (not defined $seq);
+			# length plus both ends. Hashing every base of every genome would make this slow enough
+			# that someone disables it, which is worse than a digest that could in principle collide.
+			# UPPERCASED, and that is the whole check. Measured on the hisbench twin: hiscap8 and
+			# hismis1 are 275/275 identical uppercased and only 7/275 identical raw -- they are ONE
+			# assembly soft-masked twice. A byte comparison scores that pair at 3% and stays silent,
+			# which is exactly what the first version of this check did. Only the sampled ends are
+			# uppercased, so this stays cheap on a 40 Mb genome.
+			push @{$sig{$g}}, length($seq) . ":" . uc(substr($seq, 0, 200)) . ":" . uc(substr($seq, -200));
+		}
+		my @gs = sort keys %sig;
+		foreach my $i (0 .. $#gs) {
+			foreach my $j ($i+1 .. $#gs) {
+				my %a; $a{$_} = 1 foreach (@{$sig{$gs[$i]}});
+				my $shared = 0;
+				foreach my $x (@{$sig{$gs[$j]}}) { $shared++ if (exists $a{$x}) }
+				next if (not $shared);
+				my $ni = scalar @{$sig{$gs[$i]}};
+				my $nj = scalar @{$sig{$gs[$j]}};
+				my $small = ($ni < $nj) ? $ni : $nj;
+				next if ($small == 0 || ($shared / $small) < 0.9);
+				printf("  [warn] %s and %s share %d of %d contigs BY CONTENT (%.0f%%): very likely ONE\n",
+				       $gs[$i], $gs[$j], $shared, $small, 100 * $shared / $small);
+				print  "         assembly under two names. Their comparison is a genome against itself --\n";
+				print  "         it inflates every per-captain count, and the self-contig guard cannot\n";
+				print  "         catch it because the contig NAMES differ.\n";
+			}
+		}
+	}
+
 	if ($nPoor > 0) {
 		print "  These cannot support presence/presence regardless of the biology -- the walk runs\n";
 		print "  off a contig before reaching flanking sequence, so their comparisons return\n";
@@ -717,7 +776,23 @@ sub Blast_chunks {
 	while (my $line = <$IN>) {
 		chomp $line;
 		my ($qseqid, $sseqid, $pident, $length, $qstart, $qend, $sstart, $send, $evalue, $bitscore) = split/\t/, $line;
-		next if ($length < $opts->{'hsp'});
+		# --hsp DOES NOT APPLY TO THE CAPTAIN'S OWN ANCHOR. It exists to stop a short spurious HSP
+		# from steering the WALK, and a flank chunk is a full --chunk of arbitrary sequence where
+		# that reasoning holds. The captain chunk is different in kind: it is one GENE, its length is
+		# whatever the gene is, and it is the presence/PRESENCE anchor -- no captain hit on a contig,
+		# no row for that contig at all.
+		#
+		# Measured on the hisbench fixture: of the 10 captains that failed with "no target genome
+		# carried a comparable copy", SEVEN carry a gene shorter than --hsp (default 1000): lengths
+		# 474, 474, 474, 531, 880, 880, 880. Their anchor HSP can never pass this line in ANY genome,
+		# so those captains were structurally unanswerable rather than genuinely uncopied -- and the
+		# output said "no comparable copy", which is a claim about biology.
+		#
+		# --anchorhsp gates the anchor separately. It defaults LOW, not off: an anchor still has to
+		# beat a floor, but the floor is one appropriate to a gene rather than to a tiling window.
+		my $isAnchor = ($qseqid =~ m/\|C\|0$/);
+		next if (!$isAnchor && $length < $opts->{'hsp'});
+		next if ( $isAnchor && $length < $opts->{'anchorhsp'});
 		my ($capContig) = $chunks->{$qseqid}->[2];
 		next if ($sseqid eq $capContig); # self contig; the source copy is not evidence of relocation
 		# GENOME PREFILTER (--prefilter; $retain is undef and this is dead code when it is off).
@@ -809,7 +884,8 @@ sub Call_breakpoints {
 						$chunkSize, $maxJump, $contigLength, $opts->{'nSteps'}, $ambiguous,
 						$cand, $tGenome, $SEP, $opts->{'maxgapchunks'}, $opts->{'maxhopplaces'}, $opts->{'minhopconfirm'},
 						$opts->{'resume'}, $opts->{'resumeanchor'}, $opts->{'maxresumes'},
-						$opts->{'maxresumegap'}, $opts->{'joinscan'});
+						$opts->{'maxresumegap'}, $opts->{'joinscan'},
+						$opts->{'gapresume'}, $opts->{'gapshifttol'}, $opts->{'maxgapcross'});
 				}
 				my $run = $try{'L'}->{'nColinear'} + $try{'R'}->{'nColinear'};
 				if (not defined $bestRun or $run > $bestRun) {
@@ -886,7 +962,12 @@ sub Call_breakpoints {
 					# genome even though both end as UNSCORABLE.
 					push @warn, sprintf("%s:truncated_by_assembly_join(%d_chunks_continue,%dbp,%d_contigs)",
 						$side, $r->{'hopContinues'}, ($r->{'hopContinuesBp'} || 0), ($r->{'hopContigs'} || 1));
-				} elsif ($r->{'stopReason'} eq 'tiling_limit') {
+				}
+				if (($r->{'nGapCross'} || 0) > 0) {
+					push @warn, sprintf("%s:gap_crossed_length_agreement_only(%d_gaps,%dbp,shift%+dbp)",
+						$side, $r->{'nGapCross'}, ($r->{'gapCrossBp'} || 0), ($r->{'gapShiftBp'} || 0));
+				}
+				if (0) { } elsif ($r->{'stopReason'} eq 'tiling_limit') {
 					$sideCall{$side} = 'CO_LINEAR';
 					push @warn, "${side}:tiling_limit";
 				} elsif ($r->{'colinearBeyond'} * $chunkSize >= $minFlank) {
@@ -1051,6 +1132,14 @@ sub Call_breakpoints {
 			         : ($siteCall eq 'ONE_SIDED')           ? 'REPORT_ONLY'
 			         : ($siteCall eq 'UNSCORABLE')          ? 'NOT_A_CALL'
 			         :                                        'NEGATIVE';
+			# A BOUNDARY THAT CROSSED AN UNOBSERVABLE INTERVAL IS NOT GOLD. The crossing rests on
+			# LENGTH agreement across sequence that does not exist in the source -- weaker than
+			# every other route to GOLD, which all rest on observed sequence. The governing rule
+			# says report the strength; capping the tier IS the report.
+			if ($tier eq 'GOLD'
+			    && (($res{'L'}->{'nGapCross'} || 0) + ($res{'R'}->{'nGapCross'} || 0)) > 0) {
+				$tier = 'PROVISIONAL';
+			}
 
 			# A shared block that is only the captain plus a chunk or two is the captain gene
 			# turning up in a different genomic context -- a real observation about the gene, and
@@ -1171,6 +1260,17 @@ sub Call_breakpoints {
 				unresolvedSpanBp => $unresolvedSpan,
 				hopContinuesBpL  => ($res{'L'}->{'hopContinuesBp'} || 0),
 				hopContinuesBpR  => ($res{'R'}->{'hopContinuesBp'} || 0),
+				nGapCrossL       => ($res{'L'}->{'nGapCross'} || 0),
+				nGapCrossR       => ($res{'R'}->{'nGapCross'} || 0),
+				gapCrossBpL      => ($res{'L'}->{'gapCrossBp'} || 0),
+				gapCrossBpR      => ($res{'R'}->{'gapCrossBp'} || 0),
+				gapShiftBpL      => ($res{'L'}->{'gapShiftBp'} || 0),
+				gapShiftBpR      => ($res{'R'}->{'gapShiftBp'} || 0),
+				# REFUSALS ARE THE DIAGNOSTIC. Without them a zero crossing count cannot be told
+				# apart from the test never running -- which is exactly what happened on the first
+				# A/B: 19 gap chunks in the fixture, 0 crossings, and no way to say why.
+				gapRefusedL      => ($res{'L'}->{'gapRefused'} || 0),
+				gapRefusedR      => ($res{'R'}->{'gapRefused'} || 0),
 				hopContigsL      => ($res{'L'}->{'hopContigs'} || 0),
 				hopContigsR      => ($res{'R'}->{'hopContigs'} || 0),
 				elementCall => $elementCall,
@@ -1210,7 +1310,7 @@ sub Walk_side {
 	# Walk chunks outward from the captain on one side and find where co-linearity with one
 	# target contig stops. Co-linear means: consecutive chunks land on that contig, in consistent
 	# order, in one orientation, with target gaps no larger than --maxjump.
-	my ($sideChunks, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $nSteps, $ambiguous, $capHit, $tGenome, $SEP, $maxGapChunks, $maxHopPlaces, $minHopConfirm, $doResume, $resumeAnchor, $maxResumes, $resumeGapLimit, $joinScan) = @_;
+	my ($sideChunks, $hits, $chunks, $tContig, $chunkSize, $maxJump, $contigLength, $nSteps, $ambiguous, $capHit, $tGenome, $SEP, $maxGapChunks, $maxHopPlaces, $minHopConfirm, $doResume, $resumeAnchor, $maxResumes, $resumeGapLimit, $joinScan, $doGapResume, $gapShiftTol, $maxGapCross) = @_;
 	$maxHopPlaces = 3 if (not defined $maxHopPlaces);
 	$minHopConfirm = 1 if (not defined $minHopConfirm);
 	$maxGapChunks = 0 if (not defined $maxGapChunks);
@@ -1219,9 +1319,13 @@ sub Walk_side {
 	$maxResumes = 3 if (not defined $maxResumes);
 	$resumeGapLimit = 100000 if (not defined $resumeGapLimit);
 	$joinScan = 20 if (not defined $joinScan || $joinScan < 2);
+	$doGapResume = 0 if (not defined $doGapResume);
+	$gapShiftTol = $chunkSize if (not defined $gapShiftTol);
+	$maxGapCross = 2 if (not defined $maxGapCross);
 	my %out = (nColinear => 0, colinearBeyond => 0, elsewhereBeyond => 0, absentBeyond => 0, hopContinues => 0, nHops => 0, contigs => [], hopRejectedAmbiguous => 0,
 	           nResumes => 0, resumeShiftBp => 0, maxResumeGapBp => 0,
-	           srcEdge => undef, tgtEdge => undef, stopReason => 'break', hopContinuesBp => 0);
+	           srcEdge => undef, tgtEdge => undef, stopReason => 'break', hopContinuesBp => 0,
+	           nGapCross => 0, gapCrossBp => 0, gapShiftBp => 0, gapRefused => 0);
 	return(\%out) if (not defined $sideChunks);
 
 	my @ks = sort {$a <=> $b} keys %{$sideChunks};
@@ -1239,11 +1343,59 @@ sub Walk_side {
 	my $nResumes = 0;
 	my $resumeShift = 0;
 	my $maxResumeGap = 0;
+	my ($nGapCross, $gapCrossBp, $gapShiftBp, $gapRefused) = (0, 0, 0, 0);
 
 	for (my $ki = 0; $ki <= $#ks; $ki++) {
 		my $k = $ks[$ki];
 		my $chunkID = $sideChunks->{$k};
 		if (exists $ambiguous->{$chunkID}) {
+			# AN N-RUN IS MISSING DATA, AND MISSING DATA IS NOT A BREAK. This branch used to `last`
+			# unconditionally, so an N-chunk got ZERO tolerance while a chunk with merely no hits
+			# gets --maxgapbp. The `last` pre-empted BOTH the gap-run counter and the §4a resumption
+			# test further down, neither of which ever saw an assembly gap. Measured on the hisbench
+			# fixture that asymmetry cost 42 of 197 captains (21%) out of 330 skipped chunks in
+			# 20,546 (1.6%) -- a rounding error in the data producing a fifth of the failures.
+			#
+			# THE EVIDENCE TO STEP OVER IT WAS ALREADY COMPUTED. Reconstructing the chunk grid
+			# against the round BLAST output: 88 of 98 gapped sides (90%) already have two
+			# consecutive chunks past the gap hitting the SAME target contig. This needs no second
+			# aligner -- it needs Find_resumption, which already skips ambiguous chunks and already
+			# carries the four guards a from-scratch join rule would have to re-derive.
+			#
+			# §4a was declared DEAD for its original purpose (it cannot cross a nested cargo block:
+			# no --resumeanchor passes both acceptance fixtures). Crossing an assembly gap is a
+			# DIFFERENT job it happens to be built for, and nobody had tried it.
+			my $gres;
+			if ($doGapResume && $nGapCross < $maxGapCross) {
+				$gres = Find_resumption($ki, \@ks, $sideChunks, $hits, $curContig,
+				                        $prevLo, $prevHi, $prevStrand, $chunkSize,
+				                        $resumeAnchor, $maxJump, $ambiguous, $resumeGapLimit);
+			}
+			# THE SHIFT GATE, and it is why this is not a licence to launder. A gap over sequence the
+			# target HAS resumes at offset shift ~0; a gap HIDING a source-only insertion resumes
+			# with a shift the size of that insertion and is otherwise geometrically identical.
+			# Without this test the second becomes a false SAME_SITE -- a measured negative over an
+			# interval where an entire element could sit unobserved. The gaps in play are
+			# kilobase-scale, past the median element size, so that is not hypothetical.
+			#
+			# Passing the gate is LENGTH AGREEMENT ONLY: the target carries as much sequence there
+			# as the source's N span is long. It is NOT sequence agreement and cannot be -- the
+			# source sequence does not exist. Hence the tier cap and the warning downstream.
+			if (defined $gres && abs($gres->[3]) <= $gapShiftTol) {
+				my ($newKi, $nLo, $nHi, $shift, $gapBp) = @{$gres};
+				$nGapCross++;
+				$gapCrossBp += $gapBp;
+				$gapShiftBp += $shift;
+				($prevLo, $prevHi) = ($nLo, $nHi);
+				$curRoom = defined $contigLength->{$curContig}
+				         ? (($prevStrand eq '+') ? $contigLength->{$curContig} - $nHi : $nLo) : 1e9;
+				$gapRun = 0;
+				$n++;
+				$lastK = $ks[$newKi];
+				$ki = $newKi;
+				next;
+			}
+			$gapRefused++ if ($doGapResume);
 			$hitGap = 1; # assembly gap in the source: we cannot tell a break from missing sequence
 			last;
 		}
@@ -1460,6 +1612,10 @@ sub Walk_side {
 	$out{'nResumes'}       = $nResumes;
 	$out{'resumeShiftBp'}  = $resumeShift;   # signed: length difference between the two copies
 	$out{'maxResumeGapBp'} = $maxResumeGap;
+	$out{'nGapCross'}  = $nGapCross;
+	$out{'gapCrossBp'} = $gapCrossBp;
+	$out{'gapShiftBp'} = $gapShiftBp;
+	$out{'gapRefused'} = $gapRefused;
 
 	# ASSEMBLY JOINS ARE NOT ELEMENT BOUNDARIES.
 	#
@@ -2297,10 +2453,10 @@ sub Print_stats {
 	# was elementCall(28) reading sideCallR, and since those share a vocabulary (DIFFERENT_SITE /
 	# SAME_SITE / UNSCORABLE) it yields wrong values with no exception raised anywhere.
 	# Anything new goes AFTER idx 40. Never in the middle.
-	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\tflankAlnL\tflankAlnR\tnHopsL\tnHopsR\trefinedL\trefinedR\tcapAnchors\tintCov\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\tnResumes\tresumeShiftBp\tmaxResumeGapBp\tewBlockL\tewBlockR\ttier\tunresolvedSide\tunresolvedReason\tunresolvedSpanBp\thopContinuesBpL\thopContinuesBpR\thopContigsL\thopContigsR\n";
+	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\tflankAlnL\tflankAlnR\tnHopsL\tnHopsR\trefinedL\trefinedR\tcapAnchors\tintCov\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\tnResumes\tresumeShiftBp\tmaxResumeGapBp\tewBlockL\tewBlockR\ttier\tunresolvedSide\tunresolvedReason\tunresolvedSpanBp\thopContinuesBpL\thopContinuesBpR\thopContigsL\thopContigsR\tnGapCrossL\tnGapCrossR\tgapCrossBpL\tgapCrossBpR\tgapShiftBpL\tgapShiftBpR\tgapRefusedL\tgapRefusedR\n";
 	my %tally;
 	foreach my $c (@{$calls}) {
-		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'flankAlnL'}, $c->{'flankAlnR'}, $c->{'nHopsL'}, $c->{'nHopsR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'intCov'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}, $c->{'nResumes'}, $c->{'resumeShiftBp'}, $c->{'maxResumeGapBp'}, $c->{'ewBlockL'}, $c->{'ewBlockR'}, $c->{'tier'}, $c->{'unresolvedSide'}, $c->{'unresolvedReason'}, $c->{'unresolvedSpanBp'}, $c->{'hopContinuesBpL'}, $c->{'hopContinuesBpR'}, $c->{'hopContigsL'}, $c->{'hopContigsR'}), "\n";
+		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'flankAlnL'}, $c->{'flankAlnR'}, $c->{'nHopsL'}, $c->{'nHopsR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'intCov'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}, $c->{'nResumes'}, $c->{'resumeShiftBp'}, $c->{'maxResumeGapBp'}, $c->{'ewBlockL'}, $c->{'ewBlockR'}, $c->{'tier'}, $c->{'unresolvedSide'}, $c->{'unresolvedReason'}, $c->{'unresolvedSpanBp'}, $c->{'hopContinuesBpL'}, $c->{'hopContinuesBpR'}, $c->{'hopContigsL'}, $c->{'hopContigsR'}, $c->{'nGapCrossL'}, $c->{'nGapCrossR'}, $c->{'gapCrossBpL'}, $c->{'gapCrossBpR'}, $c->{'gapShiftBpL'}, $c->{'gapShiftBpR'}, $c->{'gapRefusedL'}, $c->{'gapRefusedR'}), "\n";
 		$tally{$c->{'elementCall'}}++;
 	}
 	close($OUT);
@@ -2555,6 +2711,10 @@ sub Opts_check {
 	$opts->{'length'} = '15000-800000' if (not defined $opts->{'length'});
 	$opts->{'pid'} = 90 if (not defined $opts->{'pid'});
 	$opts->{'hsp'} = 1000 if (not defined $opts->{'hsp'});
+	# 300 bp: long enough that a chance match is not an anchor, short enough that a real captain
+	# gene is never excluded for being a small gene. The shortest captain in the fixture bed is
+	# 474 bp; --hsp 1000 excluded it and six others from every genome silently.
+	$opts->{'anchorhsp'} = 300 if (not defined $opts->{'anchorhsp'});
 	# 30 kb, and it is a BP quantity, not "6 x chunk". Real elements carry internal structural
 	# variation larger than 15 kb, and a tighter window rejects chunks that plainly hit the target:
 	# measured on the oryzae fixture, a walk accepted 8 of 14 chunks that all had >=1 kb HSPs on the
@@ -2606,6 +2766,12 @@ sub Opts_check {
 	# 20 chunks = 100 kb at the default --chunk. The old hardcoded 4 made hopContinues saturate,
 	# so the corpus could not say whether a truncated element lost 20 kb or 200 kb.
 	$opts->{'joinscan'} = 20 if (not defined $opts->{'joinscan'});
+	# OPT-IN, same rule as --resume: it changes which elements are callable, so no published
+	# number moves unasked. gapshifttol defaults to one chunk -- the target must carry about as
+	# much sequence across the gap as the source's N span is long.
+	$opts->{'gapresume'} = 0 if (not defined $opts->{'gapresume'});
+	$opts->{'gapshifttol'} = $opts->{'chunk'} if (not defined $opts->{'gapshifttol'});
+	$opts->{'maxgapcross'} = 2 if (not defined $opts->{'maxgapcross'});
 	$opts->{'maxgapbp'} = 30000 if (not defined $opts->{'maxgapbp'});
 	if (not defined $opts->{'maxgapchunks'}) {
 		$opts->{'maxgapchunks'} = int($opts->{'maxgapbp'} / $opts->{'chunk'});
@@ -2695,5 +2861,6 @@ sub Opts_check {
 		$opts->{'flankpid'} = $new;
 	}
 	usage("\nError: --hsp must be at least as long as --chunk is short; --hsp cannot exceed --chunk\n") if ($opts->{'hsp'} > $opts->{'chunk'});
+	usage("\nError: --anchorhsp cannot exceed --chunk\n") if ($opts->{'anchorhsp'} > $opts->{'chunk'});
 	usage("\nError: the separator cannot be a character found in a genomeID\n") if ($opts->{'separator'} eq ':');
 }
