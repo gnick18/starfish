@@ -190,6 +190,31 @@ CREATE INDEX IF NOT EXISTS ix_mem_hap ON membership(assignment_id, haplotype_id)
 CREATE INDEX IF NOT EXISTS ix_ev_elem ON evidence(element_set_id, element_id);
 CREATE INDEX IF NOT EXISTS ix_ev_key  ON evidence(key_type, key_value);
 CREATE INDEX IF NOT EXISTS ix_elem_loc ON element(ome, contig, start);
+-- THE SHIPPED LOOKUP: a user's captain -> a known haplotype.
+--
+-- The two facts live in different element sets: captains are keyed to the boundary-evidenced set,
+-- haplotypes to the machinery set. There is NO id joining them -- element_id encodes
+-- ome_contig_START and the two sets place the same locus differently, which is the entire reason
+-- element_set exists. So the link is materialised by COORDINATE OVERLAP and the method is recorded
+-- ON EACH ROW, because a lookup that cannot say how it was made will be trusted as if it were an
+-- identity.
+--
+-- overlap_bp / frac_of_captain_locus let a consumer set its own bar. A 200 bp overlap between a
+-- 40 kb element and a 344 kb over-walk is not the same evidence as a 39 kb one, and collapsing
+-- them into "matched" is how a weak link becomes a claim.
+CREATE TABLE IF NOT EXISTS captain_haplotype (
+  captain_id        TEXT NOT NULL,
+  captain_set_id    TEXT NOT NULL REFERENCES element_set(element_set_id),
+  captain_element   TEXT NOT NULL,
+  assignment_id     TEXT NOT NULL REFERENCES assignment(assignment_id),
+  haplotype_id      TEXT NOT NULL,
+  hap_element       TEXT NOT NULL,
+  join_method       TEXT NOT NULL,   -- 'coordinate_overlap' -- never 'id'
+  overlap_bp        INTEGER,
+  frac_of_captain_locus REAL,
+  PRIMARY KEY (captain_id, assignment_id, haplotype_id)
+);
+CREATE INDEX IF NOT EXISTS ix_caphap ON captain_haplotype(captain_id);
 """
 
 
@@ -569,6 +594,144 @@ def cmd_restriction(a):
     con.close()
 
 
+def cmd_link(a):
+    """Materialise captain -> haplotype across two element sets, by coordinate overlap.
+
+    This is what makes the database useful to someone with their own genome: relocate hands them
+    captainIDs, and this answers "has this captain's element been seen before, and where". The
+    captain key is an hmmsearch GENE CALL and survives a re-boundarying, which is why the lookup is
+    hung off it rather than off an element id.
+
+    IT IS AN OVERLAP, NOT AN IDENTITY, AND EVERY ROW SAYS SO. The overlap size and its fraction of
+    the captain's locus are stored so a consumer can set its own bar rather than inheriting mine.
+    """
+    from collections import defaultdict
+    con = sqlite3.connect(a.db)
+    con.executescript(SCHEMA)
+    aset, = con.execute("SELECT element_set_id FROM assignment WHERE assignment_id=?",
+                        (a.assignment,)).fetchone() or (None,)
+    if aset is None:
+        sys.exit("FATAL: assignment %s not in %s" % (a.assignment, a.db))
+    if aset == a.captain_set:
+        sys.exit("FATAL: --captain-set and the assignment's element set are the same (%s). The link "
+                 "exists to cross two sets; within one, membership is already a join." % aset)
+
+    hap = defaultdict(list)
+    for eid, ctg, st, en in con.execute(
+            "SELECT e.element_id,e.contig,e.start,e.end FROM element e "
+            "JOIN membership m ON m.element_id=e.element_id AND m.assignment_id=? "
+            "WHERE e.element_set_id=?", (a.assignment, aset)):
+        try:
+            hap[ctg].append((int(st), int(en), eid))
+        except (TypeError, ValueError):
+            continue
+    hapof = dict(con.execute("SELECT element_id,haplotype_id FROM membership WHERE assignment_id=?",
+                             (a.assignment,)))
+
+    caps = list(con.execute(
+        "SELECT DISTINCT v.key_value, e.element_id, e.contig, e.start, e.end "
+        "FROM evidence v JOIN element e ON e.element_id=v.element_id "
+        "AND e.element_set_id=v.element_set_id "
+        "WHERE v.element_set_id=? AND v.key_type='captain'", (a.captain_set,)))
+    if not caps:
+        sys.exit("FATAL: no captain-keyed evidence in element set %s. Nothing to link -- that is a "
+                 "missing input, not an empty result." % a.captain_set)
+
+    out, unmatched = [], 0
+    for cap, ceid, ctg, cs, ce in caps:
+        try:
+            cs, ce = int(cs), int(ce)
+        except (TypeError, ValueError):
+            continue
+        best = None
+        for hs, he, heid in hap.get(ctg, []):
+            ov = min(ce, he) - max(cs, hs)
+            if ov > 0 and (best is None or ov > best[0]):
+                best = (ov, heid)
+        if best is None:
+            unmatched += 1
+            continue
+        ov, heid = best
+        out.append((cap, a.captain_set, ceid, a.assignment, hapof.get(heid, "?"), heid,
+                    "coordinate_overlap", ov, round(ov / float(max(ce - cs, 1)), 4)))
+    con.execute("DELETE FROM captain_haplotype WHERE assignment_id=?", (a.assignment,))
+    con.executemany("INSERT OR REPLACE INTO captain_haplotype VALUES (?,?,?,?,?,?,?,?,?)", out)
+    con.commit()
+    fr = [r[8] for r in out]
+    fr.sort()
+    sys.stderr.write("[hapdb] linked %s of %s captains to a haplotype in %s (%s had no overlapping "
+                     "element -- absence of a link, not absence of a haplotype)\n"
+                     % (format(len(out), ","), format(len(caps), ","), a.assignment,
+                        format(unmatched, ",")))
+    if fr:
+        sys.stderr.write("[hapdb]   overlap as a fraction of the captain locus: median %.2f, "
+                         "p10 %.2f -- a consumer should set its own floor\n"
+                         % (fr[len(fr) // 2], fr[int(0.1 * (len(fr) - 1))]))
+    con.close()
+
+
+def cmd_captain(a):
+    """THE USER-FACING LOOKUP: "I have this captain -- has its element been seen before?"
+
+    Answers with the haplotype, every isolate/species/genus that haplotype has been seen in, and --
+    inseparably -- whether the haplotype is one object. A "seen in 7 species" answer from a bin
+    containing pairs that share no sequence is counting more than one thing, so the coherence is
+    printed with the span rather than beside it.
+
+    The link itself is a COORDINATE OVERLAP across two element sets, and its size is printed. At
+    p10 the overlap covers only 7% of the captain's locus -- a link that weak is a lead, not an
+    identification, and the number is shown so the reader draws that line rather than the tool.
+    """
+    con = sqlite3.connect(a.db)
+    rows = con.execute(
+        "SELECT ch.haplotype_id, ch.overlap_bp, ch.frac_of_captain_locus, ch.join_method, "
+        "h.n_elements, h.n_omes, h.n_species, h.n_genera, h.coherence, h.median_jaccard, "
+        "h.frac_pairs_zero, a.k, a.similarity_measure "
+        "FROM captain_haplotype ch JOIN haplotype h ON h.assignment_id=ch.assignment_id "
+        "AND h.haplotype_id=ch.haplotype_id "
+        "JOIN assignment a ON a.assignment_id=ch.assignment_id "
+        "WHERE ch.captain_id=? AND ch.assignment_id=?", (a.captain, a.assignment)).fetchall()
+    if not rows:
+        known = con.execute("SELECT COUNT(*) FROM captain_haplotype WHERE assignment_id=?",
+                            (a.assignment,)).fetchone()[0]
+        print("%s: NO LINK in assignment %s." % (a.captain, a.assignment))
+        print("  That is the absence of a LINK, not the absence of a haplotype. %s captains are "
+              "linked in\n  this assignment; a captain missing from that set was either not in the "
+              "reference corpus\n  or its locus did not overlap a clustered element."
+              % format(known, ","))
+        return
+    for (hid, ov, fr, meth, ne, no, nsp, ng, coh, med, fz, k, meas) in rows:
+        print("%s  ->  %s" % (a.captain, hid))
+        print("  link: %s, %s bp = %.0f%% of the captain locus%s"
+              % (meth, format(ov, ","), 100 * fr,
+                 "   ** WEAK -- treat as a lead, not an identification" if fr < 0.25 else ""))
+        print("  haplotype: %d elements in %d isolates / %d species / %d genera"
+              % (ne, no, nsp, ng))
+        line = "  coherence: %s" % coh
+        if med is not None:
+            import math
+            ident = (" (median within-haplotype %s %.3f" % (meas, med)) + \
+                    ((" ~ %.2f%% identity at k=%s)" % (100 * math.exp(math.log(med) / k), k))
+                     if meas == "jaccard" and k and med > 0 else ")")
+            line += ident
+        print(line)
+        if coh == "incoherent":
+            print("  ** THIS BIN IS NOT ONE OBJECT (%.1f%% of its pairs share nothing). Its %d-species"
+                  "\n     span counts more than one thing -- do not quote it as this element's range."
+                  % (100 * (fz or 0), nsp))
+        elif coh == "unmeasured":
+            print("  ** coherence UNMEASURED -- not the same as coherent.")
+        print("\n  seen in:")
+        for gn, sp, ome in con.execute(
+                "SELECT o.genus,o.species,o.ome FROM membership m "
+                "JOIN assignment asg ON asg.assignment_id=m.assignment_id "
+                "JOIN element e ON e.element_id=m.element_id AND e.element_set_id=asg.element_set_id "
+                "JOIN ome o ON o.ome=e.ome WHERE m.assignment_id=? AND m.haplotype_id=? "
+                "ORDER BY o.genus,o.species,o.ome", (a.assignment, hid)):
+            print("    %-22s %-34s %s" % (gn or "-", (sp or "no mapping").replace("_", " "), ome))
+    con.close()
+
+
 def _assignments(con):
     return con.execute(
         "SELECT a.assignment_id, a.k, a.edge_threshold, a.inflation, a.similarity_measure, "
@@ -747,6 +910,19 @@ def main():
     rs.add_argument("--keep", default="measured")
     rs.add_argument("--min-n", type=int, default=25, dest="min_n")
     rs.set_defaults(fn=cmd_restriction)
+
+    lk = sub.add_parser("link")
+    lk.add_argument("--db", required=True)
+    lk.add_argument("--assignment", required=True, help="the haplotype assignment to link INTO")
+    lk.add_argument("--captain-set", required=True, dest="captain_set",
+                    help="element set holding captain-keyed evidence")
+    lk.set_defaults(fn=cmd_link)
+
+    cp = sub.add_parser("captain")
+    cp.add_argument("--db", required=True)
+    cp.add_argument("--assignment", required=True)
+    cp.add_argument("--captain", required=True)
+    cp.set_defaults(fn=cmd_captain)
 
     r = sub.add_parser("report")
     r.add_argument("--db", required=True)
