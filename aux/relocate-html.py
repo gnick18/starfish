@@ -619,6 +619,106 @@ def FS_frac(n, d, p=1):
     return "%s of %s (%.*f%%)" % (format(n, ","), format(d, ","), p, 100.0 * n / d)
 
 
+def hap_lookup(dbpath, assignment, captains):
+    """Resolve a run's captains against the shipped haplotype reference.
+
+    THE LINK IS A COORDINATE OVERLAP ACROSS TWO ELEMENT SETS, not an identity, and every row
+    carries the overlap and its fraction of the captain locus so the page can say which. Median
+    overlap in the shipped table is 73% of the locus and p10 is 7% -- a 7% link is a lead, not an
+    identification, and the tool must not draw that line silently for the reader.
+
+    A captain with NO row means no LINK was found, which is not the same as no haplotype existing:
+    it was either outside the reference corpus or its locus overlapped no clustered element. Those
+    are different facts and the panel keeps them apart.
+    """
+    out = {}
+    if not dbpath or not os.path.exists(dbpath) or not captains:
+        return out
+    import sqlite3
+    con = sqlite3.connect(dbpath)
+    q = ("SELECT ch.captain_id, ch.haplotype_id, ch.overlap_bp, ch.frac_of_captain_locus, "
+         "h.n_elements, h.n_omes, h.n_species, h.n_genera, h.coherence, h.median_jaccard, "
+         "h.frac_pairs_zero, a.k, a.similarity_measure, s.boundary_resolved "
+         "FROM captain_haplotype ch "
+         "JOIN haplotype h ON h.assignment_id=ch.assignment_id AND h.haplotype_id=ch.haplotype_id "
+         "JOIN assignment a ON a.assignment_id=ch.assignment_id "
+         "JOIN element_set s ON s.element_set_id=a.element_set_id "
+         "WHERE ch.assignment_id=? AND ch.captain_id IN (%s)"
+         % ",".join("?" * len(captains)))
+    try:
+        for r in con.execute(q, [assignment] + list(captains)):
+            out[r[0]] = r
+    except sqlite3.Error as exc:
+        sys.stderr.write("WARN: haplotype lookup failed (%s); panel omitted\n" % exc)
+    con.close()
+    return out
+
+
+def panel_haplotypes(rows, hits, dbpath, assignment, n_link_total=None):
+    """Has this captain's element been seen before, and does that answer mean anything?"""
+    caps = sorted({r["captainID"] for r in rows})
+    P = []
+    A = P.append
+    A('<div class="panel"><h2>Known haplotypes &mdash; has this element been seen before?</h2>')
+    if not dbpath:
+        A('<p class="note">No reference database supplied (<code>--hapdb</code>), so no captain '
+          'was looked up. That is a missing input, not a finding that these elements are '
+          'novel.</p></div>')
+        return "".join(P)
+    A('<p class="note">Looked up against <code>%s</code>, assignment <code>%s</code>. '
+      '<b>%s</b> of this run\'s captains resolve to a known haplotype.</p>'
+      % (html.escape(os.path.basename(dbpath)), html.escape(assignment),
+         FS_frac(len(hits), len(caps))))
+    if not hits:
+        A('<p class="note"><b>No captain in this run links to a haplotype.</b> That is the absence '
+          'of a LINK, not the absence of a haplotype &mdash; an unlinked captain was either outside '
+          'the reference corpus or its locus overlapped no clustered element. Those are different '
+          'facts, and neither is evidence that these elements are new.</p></div>')
+        return "".join(P)
+    A('<table class="loc"><tr><th>captain</th><th>haplotype</th><th>link strength</th>'
+      '<th>seen in</th><th>is that bin one object?</th></tr>')
+    weak = incoh = 0
+    for cap in caps:
+        h = hits.get(cap)
+        if not h:
+            A('<tr><td class="mono">%s</td><td class="dim">no link</td><td class="dim">&mdash;</td>'
+              '<td class="dim">&mdash;</td><td class="dim">not looked up further</td></tr>'
+              % html.escape(cap))
+            continue
+        (_, hid, ov, fr, ne, no, nsp, ng, coh, med, fz, k, meas, bres) = h
+        wk = fr is not None and fr < 0.25
+        weak += wk
+        incoh += (coh == "incoherent")
+        ident = ""
+        if meas == "jaccard" and k and med:
+            ident = " &middot; median %s %.3f &asymp; %.2f%% identity" % (
+                meas, med, 100.0 * math.exp(math.log(med) / k))
+        A('<tr><td class="mono">%s</td><td class="mono">%s</td>'
+          '<td>%s bp = %.0f%%%s</td><td>%d isolates / %d species / %d genera</td>'
+          '<td>%s%s</td></tr>'
+          % (html.escape(cap), html.escape(hid), format(int(ov or 0), ","), 100 * (fr or 0),
+             ' <b style="color:%s">WEAK</b>' % CALL_COLOUR["DIFFERENT_SITE_WEAK"] if wk else "",
+             ne, nsp, ng,
+             ('<b style="color:%s">NOT ONE OBJECT</b> &mdash; %.1f%% of its pairs share nothing'
+              % (CAPTAIN, 100 * (fz or 0))) if coh == "incoherent"
+             else ('coherence unmeasured' if coh == "unmeasured" else html.escape(coh)), ident))
+    A('</table>')
+    if incoh:
+        A('<p class="note"><b>%d of these haplotypes are not one object.</b> Their species counts '
+          'are counting more than one thing, so the "seen in N species" column must not be quoted '
+          'as this element\'s range for those rows.</p>' % incoh)
+    if weak:
+        A('<p class="note"><b>%d link(s) cover under a quarter of the captain locus.</b> The link '
+          'is a coordinate overlap across two element sets, not an identity &mdash; treat those as '
+          'a lead rather than an identification.</p>' % weak)
+    if not bres:
+        A('<p class="note">&#9888; The reference assignment was clustered on an element set with '
+          '<b>no resolved boundaries</b> (spans are an annotation-depth proxy), so every haplotype '
+          'above is provisional in the same way the reference is.</p>')
+    A('</div>')
+    return "".join(P)
+
+
 def read_viz(path):
     """relocate's own .relocate.viz.bed: contig, start, end, name, type, strand, group.
 
@@ -787,7 +887,8 @@ def panel_anatomy(rows, viz, gff=None, busco=None, groups=None, gkind=None):
     return "".join(P)
 
 
-def build(rows, title, truth_n=None, viz=None, gff=None, busco=None, groups=None, gkind=None, ins=None):
+def build(rows, title, truth_n=None, viz=None, gff=None, busco=None, groups=None,
+          gkind=None, ins=None, haps=None, hapdb=None, hapasg=None):
     viz = viz or {}
     by_cap = defaultdict(list)
     for r in rows:
@@ -839,6 +940,7 @@ def build(rows, title, truth_n=None, viz=None, gff=None, busco=None, groups=None
       'measurement &mdash; it deliberately has no terminal tick, so an open edge cannot be mistaken '
       'for a called one.</p></div>')
 
+    A(panel_haplotypes(rows, haps or {}, hapdb, hapasg))
     A(panel_signature(rows, ins or {}))
     A(panel_locations(rows, by_cap))
     A(panel_anatomy(rows, viz, gff, busco, groups, gkind))
@@ -1015,7 +1117,8 @@ def _safe(x):
     return re.sub(r"[^A-Za-z0-9._-]", "_", str(x))
 
 
-def write_site(rows, outdir, viz, title, hdr, gff=None, busco=None, groups=None, gkind=None, ins=None):
+def write_site(rows, outdir, viz, title, hdr, gff=None, busco=None, groups=None,
+               gkind=None, ins=None, haps=None, hapdb=None, hapasg=None):
     """Multi-page: an index that ranks, a page per source genome, a page per captain.
 
     One page does not survive a corpus run -- 157,253 rows in a single document is unusable, and
@@ -1114,7 +1217,7 @@ def write_site(rows, outdir, viz, title, hdr, gff=None, busco=None, groups=None,
     P.append('<p class="sub">%d comparisons &middot; %d captains &middot; %d query genomes '
              '&middot; %d target genomes</p>'
              % (len(rows), len(by_cap), len(by_src), len({r["tgtGenome"] for r in rows})))
-    P.append(build(rows, title, None, viz, gff, busco, groups, gkind, ins))
+    P.append(build(rows, title, None, viz, gff, busco, groups, gkind, ins, haps, hapdb, hapasg))
     P.append('<div class="panel"><h2>Query genomes</h2><table><thead><tr>'
              '<th class="s" onclick="rlSort(this)">genome</th>'
              '<th class="s" onclick="rlSort(this)">captains</th>'
@@ -1143,6 +1246,10 @@ def main():
                     help="gene models (GFF3 or BED) for the loci. relocate emits BOUNDARIES, never "
                          "genes -- this is your own annotation, the same one starfish needs "
                          "upstream. Optional; absence is stated on the page.")
+    ap.add_argument("--hapdb", default=None,
+                    help="shipped haplotype reference (db/haplotypes.sqlite). Resolves this run's\n                         captains against known haplotypes.")
+    ap.add_argument("--assignment", default="k510_j005_i15",
+                    help="which assignment in --hapdb to resolve against. Required because a\n                         haplotype is meaningless without the clustering that produced it.")
     ap.add_argument("--insert", default=None,
                     help="starfish insert .insert.stats -- draws the empty-site "
                          "signature beside relocate's. Captain-keyed, so it joins "
@@ -1168,6 +1275,7 @@ def main():
     gff = read_gff(a.gff)
     groups, gkind = read_groups(a.groups)
     ins = read_insert(a.insert)
+    haps = hap_lookup(a.hapdb, a.assignment, sorted({r["captainID"] for r in rows}))
     busco = set()
     if a.busco and os.path.exists(a.busco):
         for line in open(a.busco):
@@ -1181,11 +1289,13 @@ def main():
             if gid and gid not in ("Missing", "Fragmented"):
                 busco.add(gid)
     if a.outdir:
-        nf = write_site(rows, a.outdir, viz, "relocate — %s" % title, hdr, gff, busco, groups, gkind, ins)
+        nf = write_site(rows, a.outdir, viz, "relocate — %s" % title, hdr, gff, busco,
+                        groups, gkind, ins, haps, a.hapdb, a.assignment)
         print("wrote %d pages to %s/  (%d rows, %d columns read by name)"
               % (nf, a.outdir, len(rows), len(hdr)))
         return
-    body = build(rows, "relocate — %s" % title, truth_n, viz, gff, busco, groups, gkind, ins)
+    body = build(rows, "relocate — %s" % title, truth_n, viz, gff, busco, groups,
+                 gkind, ins, haps, a.hapdb, a.assignment)
     out = a.out or (a.stats.replace(".relocate.stats", "") + ".relocate.html")
     with open(out, "w") as fh:
         fh.write("<!doctype html><html lang=en><head><meta charset=utf-8>"
