@@ -32,6 +32,7 @@ header and fails loudly if one it needs is missing.
 import argparse
 import html
 import json
+import math
 import os
 import sys
 from collections import Counter, defaultdict
@@ -140,6 +141,148 @@ def evidence_bits(r):
     return out
 
 
+def fnum(v, default=None):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def panel_locations(rows, by_cap):
+    """PANEL 2 -- "where else is this element, across the target database?"
+
+    Aggregated per SOURCE GENOME rather than per captain, because that is the question a user with
+    a new assembly actually asks. The per-captain lanes below answer "what happened in each
+    comparison"; this answers "what did my genome's elements turn out to be".
+
+    ONLY BOUNDARY-CLAIMING CALLS ARE COUNTED AS LOCATIONS. A SAME_SITE call is not another
+    location, and an UNSCORABLE is not a location that was searched and not found -- it is a
+    question that was never answered. All three are shown separately, because collapsing them
+    yields a "found in N places" number that silently includes places nothing was established.
+    """
+    P = []
+    A = P.append
+    src = defaultdict(list)
+    for r in rows:
+        src[r.get("srcGenome", "?")].append(r)
+    A('<div class="panel"><h2>Where else is this element? &mdash; per query genome</h2>')
+    A('<table class="loc"><tr><th>query genome</th><th>captains</th>'
+      '<th>distinct target loci claimed</th><th>same site</th><th>not established</th></tr>')
+    for g, rs in sorted(src.items(), key=lambda kv: -len(kv[1])):
+        caps = {r["captainID"] for r in rs}
+        elsewhere, same, unres = set(), 0, 0
+        for r in rs:
+            call = r.get("elementCall") or r.get("siteCall") or ""
+            if call in ("DIFFERENT_SITE", "DIFFERENT_SITE_WEAK"):
+                elsewhere.add((r["tgtGenome"], r["tgtContig"], r.get("tgtBegin")))
+            elif call in ("SAME_SITE", "CO_LINEAR"):
+                same += 1
+            else:
+                unres += 1
+        A('<tr><td class="mono">%s</td><td>%d</td><td><b>%d</b></td><td>%d</td>'
+          '<td class="dim">%d</td></tr>'
+          % (html.escape(g), len(caps), len(elsewhere), same, unres))
+    A('</table>')
+    A('<p class="note"><b>&ldquo;Distinct target loci claimed&rdquo; counts only DIFFERENT_SITE '
+      'and DIFFERENT_SITE_WEAK</b> &mdash; calls that actually claim a boundary somewhere else. '
+      'SAME_SITE is not another location. <b>&ldquo;Not established&rdquo; is not a negative '
+      'result</b>: it is comparisons where no boundary was resolved, and it is kept in its own '
+      'column so a location count can never absorb it.</p></div>')
+    return "".join(P)
+
+
+def panel_flanks(rows):
+    """PANEL 3 -- where do the flanks diverge, and is the divergence trustworthy?
+
+    Grant's spec asked for "all the regions where the flanks diverge". The measurement is
+    flankPid, and IT CANNOT BE READ ALONE: 100% identity over a 429 bp alignment and 100% over
+    12 kb are different evidence entirely. So this plots identity AGAINST alignment length, and
+    shades the region where the alignment is too short for the identity to mean anything.
+
+    That pairing is not decorative. A real bug was found by exactly this shape -- FLANK_ABSENT
+    declared on sides whose flank aligned at 100.000% over 429 bp, i.e. asserting a negative about
+    a position the assembly had hidden. Sides in that corner are flagged here by construction.
+    """
+    pts = []
+    for r in rows:
+        call = r.get("elementCall") or r.get("siteCall") or "?"
+        for side in ("L", "R"):
+            pid = fnum(r.get("flankPid" + side))
+            aln = fnum(r.get("flankAln" + side))
+            if pid is None or aln is None or aln <= 0:
+                continue
+            pts.append(dict(pid=pid, aln=aln, call=call,
+                            side_call=r.get("sideCall" + side, ""),
+                            tgt=r.get("tgtGenome", ""), ctg=r.get("tgtContig", ""),
+                            cap=r.get("captainID", "")))
+    P = []
+    A = P.append
+    A('<div class="panel"><h2>Flank divergence &mdash; identity against how much aligned</h2>')
+    if not pts:
+        A('<p class="note"><b>No flank identity in this run.</b> <code>flankPid</code> is absent '
+          'or zero on every side, so divergence was not measured &mdash; that is a missing '
+          'measurement, not a finding of no divergence. Nothing is drawn.</p></div>')
+        return "".join(P)
+
+    W, H, L, B = 620, 250, 52, 34
+    amin, amax = min(p["aln"] for p in pts), max(p["aln"] for p in pts)
+    lo10 = math.floor(math.log10(max(amin, 1)))
+    hi10 = math.ceil(math.log10(max(amax, 10)))
+    xs = lambda a: L + (math.log10(max(a, 10 ** lo10)) - lo10) / max(hi10 - lo10, 1) * (W - L - 12)
+    pmin = min(90.0, min(p["pid"] for p in pts))
+    ys = lambda v: (H - B) - (v - pmin) / max(100.0 - pmin, 1) * (H - B - 12)
+
+    o = ['<rect x="%.1f" y="8" width="%.1f" height="%.1f" fill="%s" fill-opacity="0.30"/>'
+         % (L, xs(1000) - L, H - B - 8, UNMEASURED)]
+    o.append('<text class="axl" x="%.1f" y="22" fill="%s">alignment too short for identity to '
+             'mean much</text>' % (L + 4, MUTED))
+    ticks = list(range(int(lo10), int(hi10) + 1))
+    for i, e in enumerate(ticks):
+        # extreme ticks anchor INWARD: a centred label on the last decade runs past the viewBox,
+        # which the figure lane's bounds check catches every time and which reads as a lost axis.
+        anc = "start" if i == 0 else "end" if i == len(ticks) - 1 else "middle"
+        o.append('<line x1="%.1f" y1="8" x2="%.1f" y2="%.1f" stroke="%s" stroke-width="1" '
+                 'stroke-dasharray="2 4"/>' % (xs(10 ** e), xs(10 ** e), H - B, GRID))
+        o.append('<text class="axl" x="%.1f" y="%.1f" text-anchor="%s" fill="%s">%s</text>'
+                 % (xs(10 ** e), H - B + 14, anc, MUTED, format(10 ** e, ",")))
+    for v in range(int(pmin), 101, max(1, int((100 - pmin) / 4) or 1)):
+        o.append('<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="%s" stroke-width="1" '
+                 'stroke-dasharray="2 4"/>' % (L, ys(v), W - 12, ys(v), GRID))
+        o.append('<text class="axl" x="%.1f" y="%.1f" text-anchor="end" fill="%s">%d%%</text>'
+                 % (L - 6, ys(v) + 3.5, MUTED, v))
+    suspect = 0
+    for p in pts:
+        col = CALL_COLOUR.get(p["call"], UNMEASURED)
+        bad = p["side_call"].startswith("FLANK_ABSENT") and p["pid"] >= 99.0
+        if bad:
+            suspect += 1
+        o.append('<circle cx="%.1f" cy="%.1f" r="%s" fill="%s" fill-opacity="0.8" stroke="%s" '
+                 'stroke-width="%s"><title>%s vs %s %s\nidentity %.3f%% over %s bp\n%s / %s'
+                 '</title></circle>'
+                 % (xs(p["aln"]), ys(p["pid"]), "5" if bad else "3.4", col,
+                    CAPTAIN if bad else col, "2" if bad else "1",
+                    html.escape(p["cap"]), html.escape(p["tgt"]), html.escape(p["ctg"]),
+                    p["pid"], format(int(p["aln"]), ","), html.escape(p["call"]),
+                    html.escape(p["side_call"])))
+    o.append('<text class="axl" x="%.1f" y="%.1f" text-anchor="middle" fill="%s">flank alignment '
+             'length (bp, log)</text>' % ((L + W) / 2, H - 4, MUTED))
+    A('<svg viewBox="0 0 %d %d" width="%d" height="%d" role="img" aria-label="flank identity '
+      'against alignment length">%s</svg>' % (W, H, W, H, "".join(o)))
+    A('<p class="note"><b>Identity alone is not evidence.</b> A flank at 100%% over a few hundred '
+      'bp and one at 100%% over 12 kb are different claims, so the axis is alignment length and '
+      'the shaded band is where identity says little. Divergent flanks &mdash; the signal that a '
+      'copy sits at a different site &mdash; are the points <i>low</i> on the y axis and <i>far '
+      'right</i> on the x axis.</p>')
+    if suspect:
+        A('<p class="note" style="color:%s"><b>%d side(s) ringed in red: a flank called ABSENT '
+          'that nevertheless aligned at &ge;99%%.</b> Absence asserted where the sequence in fact '
+          'matches almost perfectly is a contradiction, and it is how a control fixture caught a '
+          'real defect &mdash; FLANK_ABSENT being declared after a walk was cut off by an assembly '
+          'gap, asserting a negative about a position the assembly had hidden.</p>' % (CAPTAIN, suspect))
+    A('</div>')
+    return "".join(P)
+
+
 def build(rows, title, truth_n=None):
     by_cap = defaultdict(list)
     for r in rows:
@@ -190,6 +333,9 @@ def build(rows, title, truth_n=None):
       'claim on both sides. A dashed hollow bar was never measured. A chevron marks a side with no '
       'measurement &mdash; it deliberately has no terminal tick, so an open edge cannot be mistaken '
       'for a called one.</p></div>')
+
+    A(panel_locations(rows, by_cap))
+    A(panel_flanks(rows))
 
     # ---- per captain
     A('<div class="panel"><h2>Per captain &mdash; every distinct locus, never a merged summary</h2>')
@@ -277,6 +423,12 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:%(muted)s;
 .lane .ctg{display:block;color:%(muted)s;font-size:10.5px}
 .lane .call{font-size:11.5px;color:%(muted)s}
 .ev{grid-column:2/-1;color:%(muted)s;font-size:11px;margin:-2px 0 6px 200px}
+.loc{width:100%%;border-collapse:collapse;font-size:12.5px}
+.loc th,.loc td{text-align:left;padding:5px 14px 5px 0;border-bottom:1px solid %(grid)s}
+.loc th{font-size:10.5px;text-transform:uppercase;letter-spacing:.04em;color:%(muted)s}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.dim{color:%(muted)s}
+.axl{font:10px ui-monospace,SFMono-Regular,Menlo,monospace}
 @media (prefers-color-scheme:dark){
  body{background:#141413;color:#f0efec}
  .panel,.cap{border-color:#302f2c}
