@@ -1,0 +1,52 @@
+# Local development image for THIS FORK, not the published package.
+#
+# apptainer/starfish.def installs `starfish` from the egluckthaler conda channel. That is right for
+# reproducing the published tool and WRONG for developing against this fork: every change in
+# main/relocate -- the tier vocabulary, FLANK_UNTESTABLE, Elsewhere_block, --prefilter, flankPid --
+# exists only in the working tree. So this image ships the DEPENDENCIES and bind-mounts the fork,
+# which means the code under test is always the code on disk and never a stale copy baked into a
+# layer.
+#
+# linux/amd64 on purpose: bioconda does not build metaeuk or mmseqs2 for osx-arm64. Under emulation
+# on an Apple Silicon host this is slow for large runs and entirely adequate for the 6 example
+# genomes (3.6k-7k genes each).
+#
+#   docker build --platform linux/amd64 -f apptainer/Dockerfile.dev -t starfish-dev .
+#   docker run --rm --platform linux/amd64 -v "$PWD":/work -w /work starfish-dev \
+#          perl main/relocate --help
+#
+# eggnog-mapper and circos are deliberately absent: eggnog pulls a multi-GB database that the
+# example set already ships pre-computed in examples/ann/, and circos is only used by the viz
+# entry points this lane has replaced with HTML.
+FROM --platform=linux/amd64 continuumio/miniconda3:24.1.2-0
+
+SHELL ["/bin/bash", "-lc"]
+
+RUN conda config --add channels defaults \
+ && conda config --add channels bioconda \
+ && conda config --add channels conda-forge \
+ && conda config --set channel_priority flexible
+
+# Pinned to starfish.yml where that file pins, so the image cannot drift from the published
+# environment on the tools whose OUTPUT this fork parses. An unpinned blast or metaeuk would change
+# what the parser sees without changing a line of code here.
+RUN conda install -y -n base \
+      perl=5.32 \
+      metaeuk=6.a5d39d9 \
+      bedtools=2.30.0 \
+      hmmer=3.3.2 \
+      blast=2.12.0 \
+      minimap2=2.24 \
+      samtools=1.16 \
+      mcl=14.137 \
+      sourmash=4.6.1 \
+      mummer4=4.0.0 \
+      mafft \
+ && conda clean -afy
+
+# starfish's perl entry points use these
+RUN cpan -T List::Util Getopt::Long File::Basename 2>/dev/null || true
+
+ENV PATH=/opt/conda/bin:$PATH
+WORKDIR /work
+CMD ["bash"]
