@@ -297,6 +297,31 @@ def read_gff(path):
     g = defaultdict(list)
     if not path or not os.path.exists(path):
         return g
+
+    # master_starfish.tsv is a THIRD shape and the project's only surviving gene-level annotation:
+    # ome, contig, start, end, strand, idtag, overlap_gene, target_id, score. Detected by header,
+    # not by extension, because it is a .tsv like everything else here. `idtag` is the machinery
+    # ROLE (tyr = captain, and the other five idtags), which is strictly better than a bare arrow:
+    # the gene's function is what a reader is looking for.
+    with open(path) as fh:
+        head = fh.readline().rstrip("\n").split("\t")
+    if head[:6] == ["ome", "contig", "start", "end", "strand", "idtag"]:
+        with open(path) as fh:
+            fh.readline()
+            for line in fh:
+                f = line.rstrip("\n").split("\t")
+                if len(f) < 7:
+                    continue
+                try:
+                    b, e = int(f[2]), int(f[3])
+                except ValueError:
+                    continue
+                # name carries the idtag so the renderer can colour by role without a second table
+                g[f[1]].append((b, e, f[4], "%s|%s" % (f[6] or f[1], f[5])))
+        for k in g:
+            g[k].sort()
+        return g
+
     with open(path) as fh:
         for line in fh:
             if line.startswith("#"):
@@ -336,7 +361,15 @@ def arrows(gs, beg, end, x0, w, y, h=9, busco=None):
         a = x0 + w * (max(gb, beg) - beg) / span
         b = x0 + w * (min(ge, end) - beg) / span
         gw = max(b - a, 1.0)
-        col = CAPTAIN if (busco and gid in busco) else "#7b8a86"
+        role = gid.rsplit("|", 1)[1] if "|" in gid else None
+        if role == "tyr":
+            col = CAPTAIN                      # the captain, in the same red locus-viz uses
+        elif role:
+            col = CALL_COLOUR["DIFFERENT_SITE"]   # other tracked machinery
+        elif busco and gid in busco:
+            col = CALL_COLOUR["ONE_SIDED"]
+        else:
+            col = "#7b8a86"
         tip = min(4.0, gw)
         if gw <= 2.5:
             o.append('<rect x="%.2f" y="%.1f" width="%.2f" height="%d" fill="%s" '
