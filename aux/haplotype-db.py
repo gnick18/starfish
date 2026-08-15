@@ -88,7 +88,16 @@ CREATE TABLE IF NOT EXISTS assignment (
   k                 INTEGER,
   edge_threshold    REAL,
   inflation         REAL,
-  similarity_measure TEXT NOT NULL,         -- 'jaccard' | 'containment'  -- NOT interchangeable
+  -- 'jaccard' | 'containment_max' | 'containment_min'. THREE measures, not two, and the two
+  -- containments answer DIFFERENT QUESTIONS -- so they must never share a name:
+  --   containment_max = shared / smaller sketch. "Is this the SAME ELEMENT?" An over-walked
+  --     element that CONTAINS a correct one scores ~1.0, so the over-walk stops mattering from
+  --     the smaller element's side. THIS is the one for haplotype membership.
+  --   containment_min = shared / larger sketch. "Is this the SAME BOUNDARY?" The same pair scores
+  --     ~0.12. THIS is the one for boundary-quality QC.
+  -- Recording only "containment" would make a membership run and a QC run indistinguishable after
+  -- the fact, which is the same class of error as pooling jaccard with either.
+  similarity_measure TEXT NOT NULL,
   source_file       TEXT,
   source_sha256_12  TEXT,
   n_elements        INTEGER,
@@ -491,6 +500,66 @@ def cmd_compare_sets(a):
     con.close()
 
 
+def cmd_restriction(a):
+    """What a span_confidence filter would DROP, by taxon -- because a filter is a scope
+    restriction, not a neutral operation.
+
+    Restricting an element set to 'measured' spans is defensible only if you can show what left.
+    If the excluded rows concentrate in a lineage, the restriction is itself a SELECTION and every
+    downstream number inherits that bias -- so this prints the excluded rate per genus against the
+    base rate, and how few genera carry half the exclusions.
+    """
+    from collections import Counter, defaultdict
+    con = sqlite3.connect(a.db)
+    rows = con.execute("SELECT e.span_confidence, o.genus FROM element e JOIN ome o ON o.ome=e.ome "
+                       "WHERE e.element_set_id=?", (a.element_set,)).fetchall()
+    if not rows:
+        sys.exit("FATAL: element set %s has no elements in %s" % (a.element_set, a.db))
+    if all(cf is None for cf, _ in rows):
+        sys.exit("FATAL: element set %s carries no span_confidence, so there is nothing to restrict "
+                 "ON. That is not the same as nothing being excluded." % a.element_set)
+    keep = set(a.keep.split(","))
+    tot, byg = Counter(), defaultdict(Counter)
+    for cf, gn in rows:
+        cls = "keep" if cf in keep else "drop"
+        tot[cls] += 1
+        byg[gn or "(unmapped)"][cls] += 1
+    N = sum(tot.values())
+    base = tot["drop"] / float(N)
+    print("SCOPE RESTRICTION on %s: keeping span_confidence in {%s}" % (a.element_set, a.keep))
+    print("  %s of %s kept, %s dropped (%.1f%%)"
+          % (format(tot["keep"], ","), format(N, ","), format(tot["drop"], ","), 100 * base))
+    rk = []
+    for g, c in byg.items():
+        n = sum(c.values())
+        if n >= a.min_n:
+            rk.append((c["drop"] / float(n), n, c["drop"], g))
+    rk.sort(reverse=True)
+    print("\n  by GENUS (>= %d elements), ranked by drop rate:" % a.min_n)
+    print("  %-26s %8s %9s %8s %9s" % ("genus", "n", "dropped", "rate", "vs base"))
+    for rate, n, dr, g in rk[:10]:
+        print("  %-26s %8s %9s %7.1f%% %8.2fx"
+              % (g, format(n, ","), format(dr, ","), 100 * rate, rate / base if base else 0))
+    ex = sorted(((c["drop"], g) for g, c in byg.items()), reverse=True)
+    cum, need = 0, 0
+    for i, (v, g) in enumerate(ex, 1):
+        cum += v
+        if cum >= 0.5 * tot["drop"]:
+            need = i
+            break
+    print("\n  CONCENTRATION: %d genera of %d hold 50%% of the dropped elements."
+          % (need, len(byg)))
+    wiped = [(n, g, dr) for rate, n, dr, g in rk if rate >= 0.9]
+    if wiped:
+        print("  NEARLY ELIMINATED by this restriction (>=90% dropped):")
+        for n, g, dr in wiped:
+            print("    %-24s %s of %s" % (g, format(dr, ","), format(n, ",")))
+        print("  A restriction that removes a genus almost entirely is a SELECTION. Every "
+              "downstream\n  number on the restricted set inherits it, and it must be reported "
+              "beside the result,\n  not in a methods note.")
+    con.close()
+
+
 def _assignments(con):
     return con.execute(
         "SELECT a.assignment_id, a.k, a.edge_threshold, a.inflation, a.similarity_measure, "
@@ -638,8 +707,10 @@ def main():
     b.add_argument("--k", type=int)
     b.add_argument("--threshold", type=float)
     b.add_argument("--inflation", type=float)
-    b.add_argument("--measure", required=True, choices=["jaccard", "containment"],
-                   help="containment is a DIFFERENT measure, not a stricter jaccard")
+    b.add_argument("--measure", required=True,
+                   choices=["jaccard", "containment_max", "containment_min"],
+                   help="containment is not a stricter jaccard, and max/min are different "
+                        "questions: max = same element (membership), min = same boundary (QC)")
     b.add_argument("--coherence", help="haplotype/n_elements/n_pairs/min/median/max/frac_pairs_zero")
     b.add_argument("--attachment", help="element_id/median_j_to_rest/n_zero_pairs/n_pairs")
     b.add_argument("--source", default="shipped", choices=["shipped", "local"])
@@ -660,6 +731,13 @@ def main():
     cs.add_argument("--set-a", required=True, dest="set_a")
     cs.add_argument("--set-b", required=True, dest="set_b")
     cs.set_defaults(fn=cmd_compare_sets)
+
+    rs = sub.add_parser("restriction")
+    rs.add_argument("--db", required=True)
+    rs.add_argument("--element-set", required=True, dest="element_set")
+    rs.add_argument("--keep", default="measured")
+    rs.add_argument("--min-n", type=int, default=25, dest="min_n")
+    rs.set_defaults(fn=cmd_restriction)
 
     r = sub.add_parser("report")
     r.add_argument("--db", required=True)
