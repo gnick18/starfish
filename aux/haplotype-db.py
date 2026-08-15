@@ -55,8 +55,35 @@ import sys
 from collections import defaultdict
 
 SCHEMA = """
+-- THE ELEMENT SET IS VERSIONED TOO, and this is not symmetry for its own sake.
+--
+-- The first version of this schema versioned the ASSIGNMENT and treated elements as stable. They
+-- are not. The incumbent set (Jul 23, 14,079 elements) has NO BOUNDARY EVIDENCE: each span is
+-- min/max over *detected machinery genes*, so it moves with annotation depth. The relocate re-run
+-- produces real boundaries, which means THE SAME LOCUS WILL HAVE A DIFFERENT SPAN in the new set.
+--
+-- With one `element` table the re-run either overwrites spans -- destroying any comparison against
+-- work done on the old set -- or collides on the primary key. Both are worse than a column. So an
+-- element is identified by (element_set_id, element_id), and an assignment names the set it
+-- clustered. "Is this haplotype an artifact of unresolved boundaries?" then becomes a query rather
+-- than an argument.
+--
+-- `boundary_resolved` is the load-bearing flag: it is what separates a measured extent from an
+-- annotation-depth proxy, and the size confounder that made within-haplotype Jaccard unreadable is
+-- exactly the difference between the two.
+CREATE TABLE IF NOT EXISTS element_set (
+  element_set_id    TEXT PRIMARY KEY,
+  boundary_method   TEXT NOT NULL,          -- 'machinery_extent' | 'relocate_boundary' | 'insert_emptysite'
+  boundary_resolved INTEGER NOT NULL,       -- 0 = span is an annotation-depth proxy, NOT a boundary
+  source_file       TEXT,
+  source_sha256_12  TEXT,
+  n_elements        INTEGER,
+  snapshot_date     TEXT,
+  notes             TEXT
+);
 CREATE TABLE IF NOT EXISTS assignment (
   assignment_id     TEXT PRIMARY KEY,
+  element_set_id    TEXT NOT NULL REFERENCES element_set(element_set_id),
   method            TEXT NOT NULL,          -- e.g. 'sourmash+mcl'
   k                 INTEGER,
   edge_threshold    REAL,
@@ -76,14 +103,19 @@ CREATE TABLE IF NOT EXISTS ome (
   private INTEGER DEFAULT 0                 -- 1 = never include in anything leaving this machine
 );
 CREATE TABLE IF NOT EXISTS element (
-  element_id           TEXT PRIMARY KEY,
-  ome                  TEXT NOT NULL REFERENCES ome(ome),
-  contig               TEXT,
-  start                INTEGER,
-  end                  INTEGER,
-  -- min/max over DETECTED MACHINERY GENES. Named so it can never be read as element size:
-  -- two true copies annotated to different depth differ here with no difference in sequence.
-  machinery_extent_bp  INTEGER
+  element_set_id  TEXT NOT NULL REFERENCES element_set(element_set_id),
+  element_id      TEXT NOT NULL,
+  ome             TEXT NOT NULL REFERENCES ome(ome),
+  contig          TEXT,
+  start           INTEGER,
+  end             INTEGER,
+  -- The span, whose MEANING depends on the set: a measured boundary where boundary_resolved=1,
+  -- and min/max over detected machinery genes where it is 0. In the latter case two true copies
+  -- annotated to different depth differ here with no difference in sequence, so it must never be
+  -- read as element size. Deliberately NOT called machinery_extent_bp any more -- that name was
+  -- right for one element set and would be a lie for the next.
+  span_bp         INTEGER,
+  PRIMARY KEY (element_set_id, element_id)
 );
 CREATE TABLE IF NOT EXISTS membership (
   assignment_id TEXT NOT NULL REFERENCES assignment(assignment_id),
@@ -113,17 +145,25 @@ CREATE TABLE IF NOT EXISTS element_attachment (
   n_pairs           INTEGER,
   PRIMARY KEY (assignment_id, element_id)
 );
--- Evidence is per ELEMENT on purpose: it is an observation about a locus and SURVIVES a
+-- Evidence is per ELEMENT, never per haplotype: it is an observation about a LOCUS and survives a
 -- re-clustering. Hanging it off a haplotype would destroy it every time the definition moves.
+--
+-- It does NOT survive a re-BOUNDARYING for free, and pretending otherwise would be the same error
+-- one level down. element_id encodes coordinates (ome_contig_start), and new boundaries move the
+-- start -- so carrying evidence from one element set to the next is a COORDINATE-OVERLAP JOIN, not
+-- an id join. An id join would look like it worked and would silently drop every element whose
+-- boundary was corrected, which is exactly the population the re-run exists to fix.
 CREATE TABLE IF NOT EXISTS evidence (
-  element_id TEXT NOT NULL REFERENCES element(element_id),
-  kind       TEXT NOT NULL,       -- 'insert' | 'relocate'
-  call       TEXT,
-  tier       TEXT,
-  detail     TEXT
+  element_set_id TEXT NOT NULL REFERENCES element_set(element_set_id),
+  element_id     TEXT NOT NULL,
+  kind           TEXT NOT NULL,   -- 'insert' | 'relocate'
+  call           TEXT,
+  tier           TEXT,
+  detail         TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_mem_hap ON membership(assignment_id, haplotype_id);
-CREATE INDEX IF NOT EXISTS ix_ev_elem ON evidence(element_id);
+CREATE INDEX IF NOT EXISTS ix_ev_elem ON evidence(element_set_id, element_id);
+CREATE INDEX IF NOT EXISTS ix_elem_loc ON element(ome, contig, start);
 """
 
 
@@ -188,11 +228,15 @@ def cmd_build(a):
     con.executemany("INSERT OR IGNORE INTO ome(ome,species,genus) VALUES (?,?,?)",
                     [(o, o2s.get(o, (None, None))[0], o2s.get(o, (None, None))[1])
                      for o in sorted(omes_used)])
-    con.executemany("INSERT OR IGNORE INTO element VALUES (?,?,?,?,?,?)",
-                    [(e, ) + elems[e] for e in sorted(memb)])
+    con.execute("INSERT OR REPLACE INTO element_set VALUES (?,?,?,?,?,?,?,?)",
+                (a.element_set, a.boundary_method, 1 if a.boundary_resolved else 0,
+                 os.path.basename(a.elements), sha12(a.elements), len(elems),
+                 a.snapshot_date, a.set_notes))
+    con.executemany("INSERT OR REPLACE INTO element VALUES (?,?,?,?,?,?,?)",
+                    [(a.element_set, e) + elems[e] for e in sorted(memb)])
 
-    con.execute("INSERT OR REPLACE INTO assignment VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (a.assignment, a.method, a.k, a.threshold, a.inflation, a.measure,
+    con.execute("INSERT OR REPLACE INTO assignment VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (a.assignment, a.element_set, a.method, a.k, a.threshold, a.inflation, a.measure,
                  os.path.basename(a.nodes), sha12(a.nodes), len(memb),
                  len(set(memb.values())), a.source, a.notes))
     con.execute("DELETE FROM membership WHERE assignment_id=?", (a.assignment,))
@@ -263,9 +307,11 @@ def cmd_build(a):
 
 
 def _assignments(con):
-    return con.execute("SELECT assignment_id, k, edge_threshold, inflation, similarity_measure, "
-                       "n_elements, n_haplotypes, source FROM assignment "
-                       "ORDER BY assignment_id").fetchall()
+    return con.execute(
+        "SELECT a.assignment_id, a.k, a.edge_threshold, a.inflation, a.similarity_measure, "
+        "a.n_elements, a.n_haplotypes, a.element_set_id, s.boundary_resolved "
+        "FROM assignment a JOIN element_set s ON s.element_set_id=a.element_set_id "
+        "ORDER BY a.assignment_id").fetchall()
 
 
 def cmd_report(a):
@@ -274,11 +320,17 @@ def cmd_report(a):
     if not asg:
         sys.exit("FATAL: %s holds no assignments." % a.db)
     print("ASSIGNMENTS IN %s" % a.db)
-    print("  %-22s %6s %8s %6s %-12s %9s %9s %s"
-          % ("assignment", "k", "thresh", "infl", "measure", "elements", "haplotypes", "source"))
+    print("  %-20s %5s %7s %5s %-11s %8s %8s %-18s %s"
+          % ("assignment", "k", "thresh", "infl", "measure", "elements", "haplo", "element_set",
+             "boundaries"))
     for r in asg:
-        print("  %-22s %6s %8s %6s %-12s %9s %9s %s"
-              % (r[0], r[1], r[2], r[3], r[4], format(r[5], ","), format(r[6], ","), r[7]))
+        print("  %-20s %5s %7s %5s %-11s %8s %8s %-18s %s"
+              % (r[0], r[1], r[2], r[3], r[4], format(r[5], ","), format(r[6], ","), r[7],
+                 "RESOLVED" if r[8] else "NOT resolved (span = annotation proxy)"))
+    if any(not r[8] for r in asg):
+        print("  NOTE: an element set without resolved boundaries has spans set by ANNOTATION "
+              "DEPTH, not by measurement. Every within-haplotype similarity computed on it is "
+              "confounded by that, and every panel built on it is PROVISIONAL.")
     if len({r[4] for r in asg}) > 1:
         print("  NOTE: this file mixes similarity measures. Jaccard and containment are DIFFERENT "
               "measures, not strict/loose settings of one -- never pool them.")
@@ -349,20 +401,29 @@ def cmd_hap(a):
 
     print("\n  every isolate, species and genus this haplotype has been seen in:")
     q = con.execute("SELECT o.ome, o.species, o.genus, e.element_id, e.contig, "
-                    "e.machinery_extent_bp, a.median_j_to_rest, a.n_zero_pairs "
-                    "FROM membership m JOIN element e ON e.element_id=m.element_id "
+                    "e.span_bp, a.median_j_to_rest, a.n_zero_pairs "
+                    "FROM membership m "
+                    "JOIN assignment asg ON asg.assignment_id=m.assignment_id "
+                    "JOIN element e ON e.element_id=m.element_id "
+                    "AND e.element_set_id=asg.element_set_id "
                     "JOIN ome o ON o.ome=e.ome "
                     "LEFT JOIN element_attachment a ON a.element_id=m.element_id "
                     "AND a.assignment_id=m.assignment_id "
                     "WHERE m.assignment_id=? AND m.haplotype_id=? ORDER BY o.genus,o.species,o.ome",
                     (a.assignment, a.haplotype))
-    print("  %-12s %-32s %11s %9s %6s" % ("ome", "species", "extent_bp", "attach", "zeros"))
+    print("  %-12s %-32s %11s %9s %6s" % ("ome", "species", "span_bp", "attach", "zeros"))
     for ome, sp, gn, eid, ctg, span, att, nz in q:
         print("  %-12s %-32s %11s %9s %6s"
               % (ome, sp or "(no mapping)", "n/a" if span is None else format(span, ","),
                  "n/a" if att is None else "%.3f" % att, "n/a" if nz is None else nz))
-    print("\n  extent_bp is min/max over DETECTED MACHINERY GENES, not element size: two true "
-          "copies\n  annotated to different depth differ here with no difference in sequence.")
+    br, = con.execute("SELECT s.boundary_resolved FROM assignment a JOIN element_set s "
+                      "ON s.element_set_id=a.element_set_id WHERE a.assignment_id=?",
+                      (a.assignment,)).fetchone()
+    print("\n  span_bp: %s" % ("measured boundaries." if br else
+          "NOT a boundary -- min/max over DETECTED MACHINERY GENES. Two true\n"
+          "  copies annotated to different depth differ here with no difference in sequence, so "
+          "this\n  column must not be read as element size, and the similarities above are "
+          "confounded by it."))
     con.close()
 
 
@@ -377,6 +438,17 @@ def main():
     b.add_argument("--elements", required=True)
     b.add_argument("--ome2species", required=True)
     b.add_argument("--assignment", required=True, help="id for THIS clustering, e.g. k510_j005_i15")
+    b.add_argument("--element-set", required=True, dest="element_set",
+                   help="id for the ELEMENT SET being clustered, e.g. machinery_jul23. Versioned "
+                        "separately from the assignment because new boundaries change the span of "
+                        "the same locus.")
+    b.add_argument("--boundary-method", required=True, dest="boundary_method",
+                   choices=["machinery_extent", "relocate_boundary", "insert_emptysite"])
+    b.add_argument("--boundary-resolved", action="store_true", dest="boundary_resolved",
+                   help="set ONLY when spans are measured boundaries. Absent = the span is an "
+                        "annotation-depth proxy and must not be read as element size.")
+    b.add_argument("--snapshot-date", dest="snapshot_date", default=None)
+    b.add_argument("--set-notes", dest="set_notes", default=None)
     b.add_argument("--method", default="sourmash+mcl")
     b.add_argument("--k", type=int)
     b.add_argument("--threshold", type=float)
