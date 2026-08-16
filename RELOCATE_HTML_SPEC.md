@@ -469,6 +469,25 @@ storing a subset.
   re-examined even after the tool changes
 - **the GUI reads it**; it is not written *for* the GUI, which is why it must not be a subset
 
+**Sessions are editable — overwrite or save-as, the user's call.** That is cheap and correct, with
+one condition that costs a few lines and prevents the failure this project keeps re-finding: **the
+header must say what produced it.**
+
+```
+session header:  tool version · input paths + sha256 · parameters that produced the DERIVED
+                 columns · parent session id, if this one was derived from another
+```
+
+Why those four and not more: the raw columns never change under a re-score, so any derived verdict
+is recoverable **as long as you know the parameters that made it**. With the header, overwriting is
+safe — the original verdicts re-derive. Without it, two sessions with the same filename and
+different thresholds are indistinguishable, and overwriting silently destroys the ability to
+compare. **A session that cannot name its parameters is a table of opinions.**
+
+`parent` matters because a re-scored session is not a new run and must not look like one. It is the
+same distinction as `element_set`: the derived thing coexists with what it came from rather than
+replacing it.
+
 **What it cannot do, and must say so.** Gates and tiers are pure functions of the raw columns and
 re-score offline. **Geometry does not** — `srcBegin`/`srcEnd` move with the walk, so a session
 cannot be re-scored for anything that changes boundary-finding (`--resume`, `--length`,
