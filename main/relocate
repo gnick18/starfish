@@ -1281,11 +1281,59 @@ sub Call_breakpoints {
 			# measured results ("a real negative, not a failure", per the stopReason block above),
 			# whereas UNSCORABLE is the absence of a measurement. Merging them would let a
 			# fragmented assembly masquerade as evidence of no movement.
-			my $tier = ($siteCall eq 'DIFFERENT_SITE')      ? 'GOLD'
-			         : ($siteCall eq 'DIFFERENT_SITE_WEAK') ? 'PROVISIONAL'
-			         : ($siteCall eq 'ONE_SIDED')           ? 'REPORT_ONLY'
-			         : ($siteCall eq 'UNSCORABLE')          ? 'NOT_A_CALL'
-			         :                                        'NEGATIVE';
+			# TIER IS DERIVED FROM THE EVIDENCE, NOT FROM THE CALL -- and until now it was a
+			# RENAME of $siteCall, carrying no information the call did not already carry, while
+			# claiming to be a confidence measure.
+			#
+			# WHY THAT INVERTED, which is structural rather than a slip. The side chain is
+			#     if    ($aln >= --minflankaln)      { SAME_SITE }
+			#     elsif ($ewBlock >= --minelsewhere) { DIFFERENT_SITE }
+			# Those are MUTUALLY EXCLUSIVE BRANCHES, not a strength ladder. A side can only reach
+			# DIFFERENT_SITE by FAILING the adjacency test, so siteCall=DIFFERENT_SITE requires
+			# BOTH flanks to have failed it, and tier=GOLD inherited that requirement.
+			#
+			# Measured over the gold bundle plus the non-Pezizomycotina control, per SIDE:
+			#     sideCall           n     mean flankAln   frac aln>0
+			#     SAME_SITE        128        10118 bp        0.91
+			#     FLANK_ABSENT      63          338 bp        0.57     -> demotes to PROVISIONAL
+			#     DIFFERENT_SITE   174          194 bp        0.32     -> promotes to GOLD
+			# The state GOLD was built from has the WEAKEST flank alignment of any evidenced
+			# state, weaker than the state that demotes a row. Hence a PROVISIONAL row was 3.3x
+			# more likely to carry two-sided flank evidence than a GOLD row (41.2% vs 12.5%), and
+			# filtering `tier == GOLD` returned a WORSE-evidenced subset than not filtering.
+			#
+			# THE COST OF THAT, on rows whose truth is known: the old tier called 23 of the 30
+			# non-Pezizomycotina false positives GOLD. The rule below calls ZERO of them GOLD or
+			# PROVISIONAL, while 13 of 33 starbase-curated gold calls still reach one.
+			#
+			# VOCABULARY IS UNCHANGED (GOLD/PROVISIONAL/REPORT_ONLY/NOT_A_CALL/NEGATIVE) so no
+			# consumer breaks. A DIFFERENT_SITE row with no evidence on either side now reports
+			# tier=NOT_A_CALL, and that DISAGREEMENT between elementCall and tier is the point:
+			# the caller emitted a row, and nothing observed supports it.
+			my %evid;
+			foreach my $side ('L', 'R') {
+				my $e = $res{$side}->{'elsewhereBeyond'} || 0;
+				my $b = $ewBlock{$side} || 0;
+				my $a = $flankAln{$side} || 0;
+				my $fr = ($e > 0) ? ($b / $e) : 0;
+				my $passes = ($e > 0 && $b >= $opts->{'minelsewhere'}
+				              && ($opts->{'minblockfrac'} <= 0 || $fr >= $opts->{'minblockfrac'})
+				              && ($opts->{'maxelsewhere'} <= 0 || $b <= $opts->{'maxelsewhere'}));
+				$evid{$side} = $passes ? (($fr >= 0.8) ? 'STRONG' : 'OK')
+				             : (($a > 0 || $e > 0) ? 'WEAK' : 'NONE');
+			}
+			my $nEvid   = scalar grep { $evid{$_} eq 'STRONG' || $evid{$_} eq 'OK' } ('L', 'R');
+			my $nStrong = scalar grep { $evid{$_} eq 'STRONG' } ('L', 'R');
+			my $tier;
+			if ($siteCall eq 'DIFFERENT_SITE' || $siteCall eq 'DIFFERENT_SITE_WEAK'
+			 || $siteCall eq 'ONE_SIDED') {
+				$tier = ($nEvid == 2 && $nStrong == 2) ? 'GOLD'
+				      : ($nEvid == 2)                  ? 'PROVISIONAL'
+				      : ($nEvid == 1)                  ? 'REPORT_ONLY'
+				      :                                  'NOT_A_CALL';
+			} else {
+				$tier = ($siteCall eq 'UNSCORABLE') ? 'NOT_A_CALL' : 'NEGATIVE';
+			}
 			# A BOUNDARY THAT CROSSED AN UNOBSERVABLE INTERVAL IS NOT GOLD. The crossing rests on
 			# LENGTH agreement across sequence that does not exist in the source -- weaker than
 			# every other route to GOLD, which all rest on observed sequence. The governing rule
@@ -1402,6 +1450,8 @@ sub Call_breakpoints {
 				repeatFracR => (defined $repeatFrac{'R'} ? $repeatFrac{'R'} : '.'),
 				repeatGateL => (defined $repeatGate{'L'} ? $repeatGate{'L'} : '.'),
 				repeatGateR => (defined $repeatGate{'R'} ? $repeatGate{'R'} : '.'),
+				evidenceL   => (defined $evid{'L'} ? $evid{'L'} : '.'),
+				evidenceR   => (defined $evid{'R'} ? $evid{'R'} : '.'),
 				flankAlnL   => ($flankAln{'L'} || 0),
 				flankAlnR   => ($flankAln{'R'} || 0),
 				nHopsL      => $res{'L'}->{'nHops'},
@@ -2619,10 +2669,10 @@ sub Print_stats {
 	# was elementCall(28) reading sideCallR, and since those share a vocabulary (DIFFERENT_SITE /
 	# SAME_SITE / UNSCORABLE) it yields wrong values with no exception raised anywhere.
 	# Anything new goes AFTER idx 40. Never in the middle.
-	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\tflankAlnL\tflankAlnR\tnHopsL\tnHopsR\trefinedL\trefinedR\tcapAnchors\tintCov\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\tnResumes\tresumeShiftBp\tmaxResumeGapBp\tewBlockL\tewBlockR\ttier\tunresolvedSide\tunresolvedReason\tunresolvedSpanBp\thopContinuesBpL\thopContinuesBpR\thopContigsL\thopContigsR\tnGapCrossL\tnGapCrossR\tgapCrossBpL\tgapCrossBpR\tgapShiftBpL\tgapShiftBpR\tgapRefusedL\tgapRefusedR\tflankPidL\tflankPidR\trepeatFracL\trepeatFracR\trepeatGateL\trepeatGateR\n";
+	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\tflankAlnL\tflankAlnR\tnHopsL\tnHopsR\trefinedL\trefinedR\tcapAnchors\tintCov\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\tnResumes\tresumeShiftBp\tmaxResumeGapBp\tewBlockL\tewBlockR\ttier\tunresolvedSide\tunresolvedReason\tunresolvedSpanBp\thopContinuesBpL\thopContinuesBpR\thopContigsL\thopContigsR\tnGapCrossL\tnGapCrossR\tgapCrossBpL\tgapCrossBpR\tgapShiftBpL\tgapShiftBpR\tgapRefusedL\tgapRefusedR\tflankPidL\tflankPidR\trepeatFracL\trepeatFracR\trepeatGateL\trepeatGateR\tevidenceL\tevidenceR\n";
 	my %tally;
 	foreach my $c (@{$calls}) {
-		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'flankAlnL'}, $c->{'flankAlnR'}, $c->{'nHopsL'}, $c->{'nHopsR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'intCov'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}, $c->{'nResumes'}, $c->{'resumeShiftBp'}, $c->{'maxResumeGapBp'}, $c->{'ewBlockL'}, $c->{'ewBlockR'}, $c->{'tier'}, $c->{'unresolvedSide'}, $c->{'unresolvedReason'}, $c->{'unresolvedSpanBp'}, $c->{'hopContinuesBpL'}, $c->{'hopContinuesBpR'}, $c->{'hopContigsL'}, $c->{'hopContigsR'}, $c->{'nGapCrossL'}, $c->{'nGapCrossR'}, $c->{'gapCrossBpL'}, $c->{'gapCrossBpR'}, $c->{'gapShiftBpL'}, $c->{'gapShiftBpR'}, $c->{'gapRefusedL'}, $c->{'gapRefusedR'}, $c->{'flankPidL'}, $c->{'flankPidR'}, $c->{'repeatFracL'}, $c->{'repeatFracR'}, $c->{'repeatGateL'}, $c->{'repeatGateR'}), "\n";
+		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'flankAlnL'}, $c->{'flankAlnR'}, $c->{'nHopsL'}, $c->{'nHopsR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'intCov'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}, $c->{'nResumes'}, $c->{'resumeShiftBp'}, $c->{'maxResumeGapBp'}, $c->{'ewBlockL'}, $c->{'ewBlockR'}, $c->{'tier'}, $c->{'unresolvedSide'}, $c->{'unresolvedReason'}, $c->{'unresolvedSpanBp'}, $c->{'hopContinuesBpL'}, $c->{'hopContinuesBpR'}, $c->{'hopContigsL'}, $c->{'hopContigsR'}, $c->{'nGapCrossL'}, $c->{'nGapCrossR'}, $c->{'gapCrossBpL'}, $c->{'gapCrossBpR'}, $c->{'gapShiftBpL'}, $c->{'gapShiftBpR'}, $c->{'gapRefusedL'}, $c->{'gapRefusedR'}, $c->{'flankPidL'}, $c->{'flankPidR'}, $c->{'repeatFracL'}, $c->{'repeatFracR'}, $c->{'repeatGateL'}, $c->{'repeatGateR'}, $c->{'evidenceL'}, $c->{'evidenceR'}), "\n";
 		$tally{$c->{'elementCall'}}++;
 	}
 	close($OUT);
