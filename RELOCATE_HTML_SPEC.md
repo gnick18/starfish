@@ -105,6 +105,38 @@ drawing makes this free — the classes exist once in the stylesheet and the JS 
 one grouped pass and no accumulation. And it should be `relocate --html`, not a remembered aux
 step: an output nobody generates is an output nobody reads.
 
+### 3.5 Ribbons: a budget, not a locus cap — and the user re-anchors
+
+Ribbon cost is **genes x loci**, not loci, so a locus cap is wrong in both directions. Measured:
+
+| loci | machinery-only track | full GFF3 |
+|---|---|---|
+| 2 | 1 ribbon | **20 ribbons** |
+| 4 | 3 ribbons | **60 ribbons** |
+
+Four loci is trivial with the machinery track and 5.7 KB with a real annotation. So:
+
+1. **Default anchor is the SOURCE locus**, ribbons drawn source-to-each-target. Linear in loci,
+   never all-vs-all — n-1 comparisons, not n(n-1)/2. This is ClusterBlast's model and it is what
+   the panel already does.
+2. **Budget on ribbons drawn, not on loci shown.** All loci keep their tracks; only the linking is
+   capped. Dropping a locus silently would be a coverage decision; dropping a *link* is a legibility
+   one, and the two must not be confused.
+3. **When the budget binds, the panel says so and offers the raise** — "showing 200 of 640 links;
+   show all". Same rule as the row filters: the readout carries its own denominator.
+4. **Click any locus to re-anchor.** That is not a smaller version of the default view, it answers a
+   different question: *how does THIS locus compare to the others* rather than *show me fewer*.
+
+Client-side rendering makes 3 and 4 nearly free — ribbons are derived from gene lists already
+loaded, so re-anchoring is a redraw with no new data and no new file.
+
+**WHAT I CANNOT SIZE YET, stated rather than guessed.** The gold bundle gives median 1 target locus
+per captain, p99 4, max 4 — no captain over 8, so ribbons are a non-problem there. But that bundle
+is 37 target genomes; production runs Aspergillus against ~200, and the corpus output is not local.
+**The default budget must therefore be set from a corpus run, not from this.** Until then it should
+be generous and visible rather than tight and silent: a budget that never binds costs nothing,
+while one tuned to a 37-genome bundle would quietly truncate the case it exists for.
+
 ### 3.5 What this does NOT change
 
 Every refusal in §4 is a property of the panels, not of how they are serialised, and each must
