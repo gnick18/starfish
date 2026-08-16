@@ -52,34 +52,65 @@ rate, not a guess.
 
 ---
 
-## 3. The design that follows
+## 3. The redesign — the page is a RENDERER, not a rendering
 
-### 3.1 Default output is tiered, not exhaustive
+The 313 MB is not waste to be trimmed. It is the architecture: the tool serialises every
+comparison into SVG markup, so the drawing IS the file. Measured decomposition of a real page:
+
+    SVG markup                    72.5%   (rect 25.6, text 19.1, title 7.5, circle 5.4)
+    repeated inline presentation  29.3%   of the whole page, 5,428 attributes
+    every comparison drawn TWICE          per-captain lanes AND locus anatomy
+
+Fixing the waste does not rescue it: 29% off 370 MB is still 260 MB. The volume is the problem.
+
+### 3.1 Ship the data, draw in the browser
+
+Only 17 of the 55 columns are ever drawn. Carrying those as JSON and building the SVG client-side,
+measured on the same 117-row page:
+
+| | per row | at 157,253 rows |
+|---|---|---|
+| current, pre-rendered SVG | 2,355 B | **370 MB** |
+| compact JSON, drawn fields | **183 B** | **28.8 MB** |
+| gzipped | 37 B | 5.8 MB |
+
+**12.8× smaller before tiering, 64× gzipped.** And it composes with §3.2: a per-genome page
+carries only its own slice — **8 KB** at the corpus average of 45 rows per genome.
+
+This also removes the double-draw for free. With one data payload, the lanes and the anatomy
+become two VIEWS over the same rows rather than two serialisations of them, and adding a third
+panel costs nothing on disk.
+
+### 3.2 Tiered pages, and the coverage decision stated
 
 - **Index**: run-level panels + a table of **query genomes**, never of captains. 3,495 rows is a
   page; 40,000 is not.
-- **Per query genome**: its captains, sortable, each linking to a captain page *if one exists*.
+- **Per query genome**: its own JSON slice, its captains, links to captain pages where they exist.
 - **Per captain**: written only for captains that reached a **call** — a tier above `NOT_A_CALL`.
-  A captain with no call is a row on its genome page, not a document.
 
-This is a **coverage decision and must be stated on the index**, with the count of captains that
-did not get a page and why. An output that silently omits the unscorable majority would make a
-tool that reports its denominator look like one that succeeds on everything — the exact failure
-`insert` has, whose success-only channels make a 25%-coverage tool appear 100% successful.
+That omission is a **coverage decision and must be stated on the index**, with the count of
+captains that got no page and why. Silently dropping the unscorable majority would make a tool
+that reports its denominator look like one that succeeds on everything — exactly `insert`'s
+failure, whose success-only channels make a 25%-coverage tool appear 100% successful.
+`--all-captains` forces the exhaustive write.
 
-`--all-captains` forces the exhaustive write for anyone who wants it.
+### 3.3 Presentation in CSS, not on every element
 
-### 3.2 Streaming, not accumulation
+29.3% of the page is `fill=`, `fill-opacity=`, `stroke-width=` repeated per element. Client-side
+drawing makes this free — the classes exist once in the stylesheet and the JS attaches them.
 
-2.2 GB peak RSS comes from holding every row. The renderer should group by captain on a single
-pass and emit per-captain pages as it goes.
+### 3.4 Streaming, and one command
 
-### 3.3 One command, no separate step
+2.2 GB peak RSS comes from holding every row to render it. Emitting a JSON slice per genome needs
+one grouped pass and no accumulation. And it should be `relocate --html`, not a remembered aux
+step: an output nobody generates is an output nobody reads.
 
-`relocate --html` rather than a remembered aux invocation. An output nobody generates is an
-output nobody reads.
+### 3.5 What this does NOT change
 
----
+Every refusal in §4 is a property of the panels, not of how they are serialised, and each must
+survive the port. A client-side renderer makes it *easier* to silently drop rows — a filter that
+never emits them is invisible in a way a missing `<rect>` is not — so the denominator readout
+(`showing 0 of 2 · 2 hidden by this filter`) becomes more load-bearing after this change, not less.
 
 ## 4. Panels, and what each refuses to do
 
