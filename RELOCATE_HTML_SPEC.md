@@ -320,3 +320,49 @@ the index, because pages get shared individually.
 **One thing the split makes newly possible.** Because the browser is independent of any run, a
 user can consult it *before* running anything — "has anything like this been seen?" — which is the
 question the mover dictionary was for, minus the circularity of building it from our own calls.
+
+---
+
+## 9. Hosting — what can go on a companion site, and what must not
+
+Grant raised hosting the site (ResearchOS companions). **The §8 split is exactly the line**, which
+is some evidence the split was drawn in the right place:
+
+| | hosted? | why |
+|---|---|---|
+| **haplotype browser** | **yes** — good candidate | run-independent, identical for everyone, ours to publish |
+| **genome pages** | **no, local by default** | they *are* the user's unpublished genome |
+
+**The privacy requirement is already on record and predates this.** The contribution model is that
+a user "can offer to add theirs by sending in some metadata, or keep it private and only local".
+A per-run page is derived from an unpublished assembly; publishing it by default would invert
+that, and no output of this tool should make disclosure the path of least resistance.
+
+**The rule that makes hosting safe: LINKS YES, FETCHES NO.**
+
+A link the user clicks is a choice they make. A `fetch()` on page load is a **silent disclosure** —
+it tells the host which haplotype a user is looking at, and by extension something about the genome
+they are analysing, before they have decided to share anything. Every current page is one file with
+no network access at all, and that property is worth keeping even once a companion site exists:
+
+- genome page → haplotype page: a **hyperlink**, resolved only on click
+- no page fetches data from the host to render itself
+- no analytics, no beacons, no font or CDN loads — the CSP-equivalent discipline the pages already
+  follow by construction
+
+**Offline must stay a first-class mode, not a degraded one.** A tool whose output only works with a
+network is a tool that stops working on a cluster node, in a secure environment, or in five years.
+Ship the browser locally *and* host it; the local copy is authoritative for the shipped version and
+the host is a convenience.
+
+**Versioning is the trap to design against.** A hosted browser drifts from the shipped tool the
+moment either is updated, and a user whose local `db/haplotypes.sqlite` says `k510_j005_i15` while
+the site has been re-clustered would get two different answers with no indication which they are
+looking at. So: **the assignment id and element-set id belong in the URL and on the page**, not
+implied. That is the same rule as everything else here — a haplotype is meaningless without the
+clustering that produced it.
+
+**Not evaluated yet:** I have not looked at what ResearchOS's platform requires — whether pages can
+be static, what it does about versioned artifacts, whether it wants a server-side index. The bar is
+above: static, no fetch-to-render, offline-capable locally, version in the URL. Worth checking
+those against it before committing, rather than designing around a platform I have not read.
