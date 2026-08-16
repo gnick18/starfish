@@ -2993,6 +2993,40 @@ sub Opts_check {
 	# `--chunk 10000` silently double the cargo tolerance.
 	# §4a resumption test. OPT-IN, default OFF: it changes which elements are callable, so turning it
 	# on by default would silently move every number already published against this module.
+	# --resume IS OFF BY DEFAULT PERMANENTLY, and this is a CLOSED question rather than a TODO.
+	# §4a exists to carry the walk across a NESTED CARGO BLOCK. Two discriminators were proposed for
+	# separating a true resumption from a spurious bridge, and BOTH failed -- one of them backwards.
+	#
+	# (1) DISTANCE (--maxresumegap). Fails on the geometry: at 100 kb the true case aspluc6 went
+	#     1 -> 0 resumptions (it carries nested blocks of 268,560 and 53,468 bp and MUST resume)
+	#     while the false case verdah1 went 8 -> 1 (must be 0). The TRUE case needs ~268 kb of reach
+	#     and the surviving FALSE case travelled only 49,915 bp, so the true case needs MORE reach
+	#     than the false one and no threshold can order them. This is the same trap §4a was designed
+	#     to escape: crossing the median nested block of 98,360 bp leaps 84% of whole elements.
+	#
+	# (2) CONFIRMATION STRENGTH (--resumeanchor: consecutive chunks that must continue the resumed
+	#     run). Swept 2/3/4/5 with --maxresumegap held at 300000, above aspluc6's 268,560, on
+	#     cluster 9657154. PASS was pre-registered as aspluc6 nResumes>0 AND verdah1 nResumes==0 at
+	#     the SAME anchor:
+	#
+	#       anchor   aspluc6 (must resume)   verdah1 (must NOT)
+	#            2          1  PASS                 7  FAIL
+	#            3          0  FAIL                 2  FAIL
+	#            4          0  FAIL                 0  PASS
+	#            5          0  FAIL                 0  PASS
+	#
+	#     No value satisfies both, and the failure is INVERTED: aspluc6's single TRUE resumption
+	#     dies at anchor 3 while verdah1's SPURIOUS ones survive to anchor 3. The true resumption is
+	#     supported by WEAKER confirmation than the false ones, so run-length is anti-informative
+	#     here, exactly as distance was. At anchor 2 verdah1 bridges 255,000 bp and shifts
+	#     -1,179,120 bp -- laundering whole elements.
+	#
+	# So --resume stays off, by the rule written before the sweep ran rather than after seeing it.
+	# The FLAG REMAINS because §4a turned out to be right for a DIFFERENT job it was not built for:
+	# --gapresume uses the same machinery to step over an ASSEMBLY GAP, where 88 of 98 gapped sides
+	# (90%) already have two consecutive chunks past the gap on the same target contig. Nested-cargo
+	# crossing needs an anchor that is not a run length -- neighbourhood-aware, see the nested-captain
+	# item -- and until such a discriminator exists this must not be enabled on the corpus.
 	$opts->{'resume'} = 0 if (not defined $opts->{'resume'});
 	$opts->{'resumeanchor'} = $opts->{'minanchor'} if (not defined $opts->{'resumeanchor'});
 	$opts->{'resumeanchor'} = 2 if ($opts->{'resumeanchor'} < 2);
