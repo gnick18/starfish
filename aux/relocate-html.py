@@ -45,6 +45,16 @@ CALL_COLOUR = {
     "ONE_SIDED":           "#1baf7a",
     "SAME_SITE":           "#eda100",
     "CO_LINEAR":           "#eda100",
+    # PARTIAL_COPY was MISSING and fell through to UNMEASURED grey -- which under this file's own
+    # "fill means measured" rule renders a MADE CALL as "nothing was measured here". Found only by
+    # rendering vsinsert_out (885 rows, 6 call types) instead of the gold bundle, which has fewer.
+    #
+    # Slot 7 violet, borrowed from relocate-gne-plot's span colour. Stated plainly: the validated
+    # categorical set is FOUR slots (CVD separation checked at worst adjacent dE 9.1 protan) and
+    # this is a fifth, so its separation is NOT covered by that check. It is safe here only because
+    # colour is never the sole channel in this file -- every lane carries its call as text and the
+    # legend is always present. Do not copy this hue into a figure where colour stands alone.
+    "PARTIAL_COPY":        "#4a3aa7",
 }
 UNMEASURED = "#b8b6b0"          # achromatic: nothing was measured here
 INK, MUTED, GRID, SURFACE = "#0b0b0b", "#52514e", "#e6e5e0", "#fcfcfb"
