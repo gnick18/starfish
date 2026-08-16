@@ -436,3 +436,41 @@ time in one place. A server splits rendering across endpoints, and it becomes ea
 drop rows server-side without the denominator readout ever seeing them — the very failure §3.6
 warns about, one layer deeper. **The denominator must be computed by the query that filters, and
 returned with the slice**, never recomputed by the client from what it happened to receive.
+
+---
+
+## 11. A SESSION FILE, not a rendering cache — the cblaster/clinker pattern
+
+Grant: *"then you can re-check or analyze the old runs with the jsons"*, and *"cblaster and clinker
+do this"*. Both save a session (`clinker -s session.json`, cblaster `--session`) so re-plotting,
+re-filtering and re-summarising never repeat the expensive step. That is the right model here, and
+users in this ecosystem already expect it.
+
+**It corrects §3.1.** That section said to carry "only the 17 of 55 columns that are ever drawn" —
+which is a rendering cache, and it is the same mistake as storing a verdict without its inputs: a
+subset chosen today encodes today's views, and the next question reads a column I dropped.
+
+**Measured, and the full set is affordable:**
+
+| | per row | corpus (157,253 rows) |
+|---|---|---|
+| drawn subset, 17 cols | 161 B | 25.3 MB |
+| **full, all 53 cols** | 457 B | **71.9 MB** |
+| **full, gzipped** | **35 B** | **5.6 MB** |
+| (source `.stats` TSV) | — | 54.7 MB |
+
+Full costs 2.8× the subset and **gzipped is a tenth of the TSV it came from**. There is no case for
+storing a subset.
+
+**So: `<prefix>.relocate.session.json.gz` — every column, every row, beside the existing tables.**
+
+- **re-analysis without re-running**: new thresholds, new tiers, new panels, all offline
+- **old runs stay openable** — the point Grant is making. A session from a previous corpus can be
+  re-examined even after the tool changes
+- **the GUI reads it**; it is not written *for* the GUI, which is why it must not be a subset
+
+**What it cannot do, and must say so.** Gates and tiers are pure functions of the raw columns and
+re-score offline. **Geometry does not** — `srcBegin`/`srcEnd` move with the walk, so a session
+cannot be re-scored for anything that changes boundary-finding (`--resume`, `--length`,
+refinement). A session records a run; it does not substitute for one. That belongs in the session
+header beside the input hashes, not in this document.
