@@ -935,6 +935,70 @@ def panel_absent(absent, notes, n_tested):
     return "".join(P)
 
 
+# Fields the panels draw. A SUBSET IS CORRECT HERE and that is not the mistake it would have been
+# in an archive: `.relocate.stats` keeps all 64 columns and `.relocate.run.json` keeps the
+# parameters, so this payload is a RENDERING CACHE with the authority elsewhere. The distinction
+# matters -- a subset that IS the archive encodes today's questions permanently; a subset that
+# merely draws today's panels can be regenerated from the table beside it.
+DRAW_FIELDS = ["captainID", "srcGenome", "srcContig", "srcBegin", "srcEnd", "tgtGenome",
+               "tgtContig", "tgtBegin", "tgtEnd", "elementCall", "siteCall", "tier",
+               "measuredL", "measuredR", "flankAlnL", "flankAlnR", "flankPidL", "flankPidR",
+               "sideCallL", "sideCallR", "unresolvedReason", "warnings"]
+
+
+def write_json_slices(rows, outdir, absent, hdr, src_path):
+    """Per QUERY GENOME, not per captain.
+
+    Measured: the corpus is 3,495 query genomes against 40,689 captains, so the per-genome grain is
+    a directory (~8 KB each) where the per-captain grain is 40,689 files. Nothing the panels do
+    needs the finer grain -- that file-count problem was self-inflicted.
+
+    Emits an index carrying the COUNTS THAT ARE NOT DERIVABLE FROM THE SLICES: a page that loaded
+    one genome's slice would otherwise have no way to state a run-level denominator, and would
+    report its own slice as the population. That is the same failure as omitting `.absent`.
+    """
+    import hashlib
+    os.makedirs(outdir, exist_ok=True)
+    cols = [c for c in DRAW_FIELDS if c in hdr]
+    by_src = defaultdict(list)
+    for r in rows:
+        by_src[r.get("srcGenome", "?")].append(r)
+    abs_by = defaultdict(int)
+    for a in absent or []:
+        abs_by[a.get("captainID", "?")] += 1
+
+    manifest = {"cols": cols, "genomes": [], "run": {}}
+    for g, rs in sorted(by_src.items()):
+        payload = {"genome": g, "cols": cols,
+                   "rows": [[r.get(c, "") for c in cols] for r in rs]}
+        fn = "%s.json" % _safe(g)
+        with open(os.path.join(outdir, fn), "w") as fh:
+            json.dump(payload, fh, separators=(",", ":"))
+        manifest["genomes"].append({"genome": g, "file": fn, "rows": len(rs),
+                                    "captains": len({r["captainID"] for r in rs})})
+
+    sha = None
+    if src_path and os.path.exists(src_path):
+        h = hashlib.sha256()
+        with open(src_path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        sha = h.hexdigest()[:12]
+    manifest["run"] = {
+        "source": os.path.basename(src_path) if src_path else None,
+        "source_sha256_12": sha,
+        "rows_total": len(rows),
+        "captains_tested": len({r["captainID"] for r in rows}),
+        # NOT derivable from any slice, and the reason the index exists: a page holding one
+        # genome's rows cannot otherwise know how many captains were never tested at all.
+        "captains_untested": len(abs_by),
+        "genomes": len(by_src),
+    }
+    with open(os.path.join(outdir, "index.json"), "w") as fh:
+        json.dump(manifest, fh, separators=(",", ":"))
+    return len(by_src), manifest["run"]
+
+
 def read_viz(path):
     """relocate's own .relocate.viz.bed: contig, start, end, name, type, strand, group.
 
@@ -1480,6 +1544,8 @@ def main():
                     help="shipped haplotype reference (db/haplotypes.sqlite). Resolves this run's\n                         captains against known haplotypes.")
     ap.add_argument("--assignment", default="k510_j005_i15",
                     help="which assignment in --hapdb to resolve against. Required because a\n                         haplotype is meaningless without the clustering that produced it.")
+    ap.add_argument("--json-out", default=None, dest="json_out",
+                    help="write per-QUERY-GENOME JSON slices + index.json here. The rendering\n                         payload; .stats stays the archive.")
     ap.add_argument("--absent", default=None,
                     help=".relocate.absent -- the captains that were NOT TESTED. Without it the\n                         page shows the tested population as if it were the population.")
     ap.add_argument("--insert", default=None,
@@ -1507,8 +1573,14 @@ def main():
     gff = read_gff(a.gff)
     groups, gkind = read_groups(a.groups)
     ins = read_insert(a.insert)
-    absent, absnotes = read_absent(
-        a.absent or a.stats.replace('.relocate.stats', '.relocate.absent'))
+    # str.replace is a NO-OP when the suffix is absent, so a stats file not named
+    # <prefix>.relocate.stats made this read the STATS FILE AS THE ABSENT FILE -- silently, and it
+    # reported a captain count from the wrong table. Derive the sibling only when the suffix is
+    # actually there; otherwise there is no default and the panel says the input is missing.
+    _sib = None
+    if a.stats.endswith('.relocate.stats'):
+        _sib = a.stats[:-len('.relocate.stats')] + '.relocate.absent'
+    absent, absnotes = read_absent(a.absent or _sib)
     haps = hap_lookup(a.hapdb, a.assignment, sorted({r["captainID"] for r in rows}))
     busco = set()
     if a.busco and os.path.exists(a.busco):
@@ -1522,6 +1594,13 @@ def main():
             gid = f[2] if len(f) > 2 and f[1] in ("Complete", "Duplicated") else f[0]
             if gid and gid not in ("Missing", "Fragmented"):
                 busco.add(gid)
+    if a.json_out:
+        n, run = write_json_slices(rows, a.json_out, absent, hdr, a.stats)
+        sys.stderr.write('[json] %d genome slice(s) + index.json in %s/  '
+                         '(%s rows, %s captains tested, %s never tested)\n'
+                         % (n, a.json_out, format(run['rows_total'], ','),
+                            format(run['captains_tested'], ','),
+                            format(run['captains_untested'], ',')))
     if a.outdir:
         nf = write_site(rows, a.outdir, viz, "relocate — %s" % title, hdr, gff, busco,
                         groups, gkind, ins, haps, a.hapdb, a.assignment)
