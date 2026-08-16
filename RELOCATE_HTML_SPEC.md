@@ -206,3 +206,50 @@ relocate into insert.
 `master_starfish.tsv` is accepted directly for `--gff` and colours arrows by machinery **role** —
 with the caveat that it carries only the six tracked idtags, so *a locus drawn with two arrows has
 two machinery genes, not two genes*.
+
+---
+
+## 7. The genome home page — spec
+
+Grant's design. One page per query genome; the entry point a user actually lands on.
+
+**Layout, top to bottom**
+
+1. **Genome name.**
+2. **Captains found**, each labelled with its **provenance**:
+   - `de novo` — called by `starfish annotate` (metaeuk + HMM), ID shaped `<ome>_tyr12`
+   - `in annotation` — matched a gene already in the user's GFF, ID shaped `<ome>_GCB28271.1`
+
+   Stated, not interpreted. A de novo captain is not worse evidence; it is a different provenance
+   and the user decides what to do with it. **Measured on the local runs: 55 of 401 (14%) de novo.**
+3. **Structural clade per captain**, from the published 3D-tree groupings
+   (`capfold/clade_map.tsv`, 40,689 captains; readable labels via `results_2026-08-12/clade_names.tsv`
+   — **join on `clade`, never on `label`**, and `*` marks a plurality call, not a pure one).
+   Coverage on local runs: **397 of 401 (99%)**, 125 distinct SCs. The 4 without one are shown as
+   *no SC assignment*, never as unclassified.
+4. **An antiSMASH-style track**, one button per captain, positioned along the contig.
+5. **Click a captain →** its evidence:
+   - **insert**, **relocate**, or **neither** — and *neither is displayed*, not hidden. Negative
+     and absent evidence are the point, and they are different from each other:
+     `insert` silent = **unobservable** (no failure channel);
+     `relocate` UNSCORABLE = **asked, not resolved**;
+     `relocate` SAME_SITE = **asked, resolved, no movement**.
+     Three states, never one "no evidence" bucket.
+   - the **extracted locus** around it, with the core domains we searched for highlighted and the
+     captain highlighted.
+6. **Zoomable, clickable browser** over that locus.
+
+**Why this composes with §3 rather than fighting it.** The client-side architecture is a
+precondition, not an optimisation: a zoomable browser needs the data in the page as *data*, and
+re-rendering on zoom is impossible against pre-serialised SVG. Building the browser first would
+force the port anyway.
+
+**What is already reachable**, so this is not blocked on new data: captain IDs and coordinates
+(`.relocate.bed`, `.viz.bed`), provenance (ID shape), SC (`clade_map.tsv`), domains and roles
+(`master_starfish.tsv` `idtag`/`target_id`), evidence (`.relocate.stats`, `.relocate.absent`,
+`.insert.stats`).
+
+**Open question for implementation:** an existing open-source genome browser (Grant suggested
+ResearchOS's) versus a minimal purpose-built track. The bar is that it must stay **self-contained
+with no network fetch** — every current page is one file with no CDN, and a browser that needs a
+server would break that. Evaluate before adopting.
