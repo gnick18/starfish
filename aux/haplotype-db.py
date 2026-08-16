@@ -49,6 +49,7 @@ on its own would make every local run a disclosure decision the user did not kno
 """
 import argparse
 import hashlib
+import json
 import os
 import sqlite3
 import sys
@@ -182,9 +183,18 @@ CREATE TABLE IF NOT EXISTS evidence (
   key_value      TEXT NOT NULL,   -- captainID or element_id
   element_id     TEXT,            -- resolved member of THIS element set, may be NULL
   kind           TEXT NOT NULL,   -- 'insert' | 'relocate'
+  -- DERIVED VERDICTS. Pure functions of the raw set below, and therefore RE-SCORABLE -- but only
+  -- because `raw_json` is here. An earlier version stored these two and discarded everything else,
+  -- which is the failure the engine lane named: a rule change (a gate threshold, a tier boundary)
+  -- could not be applied to shipped rows, and the database would have needed a re-ingest rather
+  -- than a re-score. Storing a verdict without its inputs makes the verdict permanent.
   call           TEXT,
   tier           TEXT,
-  detail         TEXT
+  detail         TEXT,
+  -- EVERY source column, verbatim, as JSON. Not a curated subset: the point is that the next rule
+  -- may read a column nobody currently thinks is interesting, and a subset chosen today encodes
+  -- today's rules. Costs ~200 B/row against a database already shipping at 8.7 MB.
+  raw_json       TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_mem_hap ON membership(assignment_id, haplotype_id);
 CREATE INDEX IF NOT EXISTS ix_ev_elem ON evidence(element_set_id, element_id);
@@ -403,7 +413,8 @@ def cmd_load_boundary(a):
         ev.append((a.element_set, "captain", r["captain"], eid, r["evidence"],
                    r["quality"], r["extent_confidence"],
                    "n_captains_at_locus=%s;evidence_class=%s"
-                   % (r.get("n_captains_at_locus", ""), r.get("evidence_class", ""))))
+                   % (r.get("n_captains_at_locus", ""), r.get("evidence_class", "")),
+                   json.dumps(r, separators=(",", ":"))))
 
     con.executemany("INSERT OR IGNORE INTO ome(ome,species,genus) VALUES (?,?,?)",
                     [(o, o2s.get(o, (None, None))[0], o2s.get(o, (None, None))[1])
@@ -414,7 +425,7 @@ def cmd_load_boundary(a):
     con.executemany("INSERT OR REPLACE INTO element VALUES (?,?,?,?,?,?,?,?)",
                     [(a.element_set, e) + elems[e] for e in sorted(elems)])
     con.execute("DELETE FROM evidence WHERE element_set_id=?", (a.element_set,))
-    con.executemany("INSERT INTO evidence VALUES (?,?,?,?,?,?,?,?)", ev)
+    con.executemany("INSERT INTO evidence VALUES (?,?,?,?,?,?,?,?,?)", ev)
     con.commit()
 
     from collections import Counter
