@@ -765,6 +765,50 @@ def panel_haplotypes(rows, hits, dbpath, assignment, n_link_total=None):
     return "".join(P)
 
 
+def provenance(paths):
+    """WHICH RUN produced this page. A page that cannot name its inputs cannot be trusted after
+    the inputs move, and relocate's geometry (srcBegin/srcEnd) is NOT recomputable from a later
+    run -- gates and tiers are re-scorable offline, spans are pinned to the run that emitted them.
+    So a span drawn without provenance is a number with no way back to its source.
+
+    sha256[:12] of each input, not just its path: a path is a claim about where a file was, a hash
+    is a claim about what it contained.
+    """
+    import hashlib, time
+    out = []
+    for label, path in paths:
+        if not path or not os.path.exists(path):
+            out.append((label, path or "(not supplied)", None, None))
+            continue
+        h = hashlib.sha256()
+        n = 0
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+                n += len(chunk)
+        out.append((label, path, h.hexdigest()[:12], n))
+    return out, time.strftime("%Y-%m-%d %H:%M", time.localtime())
+
+
+def panel_provenance(prov, when, nrows, ncols):
+    P = ['<div class="panel"><h2>Provenance &mdash; which run produced this page</h2>',
+         '<table class="loc"><tr><th>input</th><th>path</th><th>sha256[:12]</th>'
+         '<th>bytes</th></tr>']
+    for label, path, sha, n in prov:
+        P.append('<tr><td>%s</td><td class="mono">%s</td><td class="mono">%s</td>'
+                 '<td>%s</td></tr>'
+                 % (html.escape(label), html.escape(str(path)),
+                    sha or "&mdash;", format(n, ",") if n else "&mdash;"))
+    P.append('</table>')
+    P.append('<p class="note">Rendered %s from %s rows / %d columns. Hashes rather than paths '
+             'alone: a path says where a file was, a hash says what it contained. '
+             '<b>relocate\'s geometry is not recomputable from a later run</b> &mdash; gates and '
+             'tiers can be re-scored offline from the raw columns, but srcBegin/srcEnd move with '
+             'the walk, so any span on this page is pinned to the inputs above.</p></div>'
+             % (html.escape(when), format(nrows, ","), ncols))
+    return "".join(P)
+
+
 def read_viz(path):
     """relocate's own .relocate.viz.bed: contig, start, end, name, type, strand, group.
 
@@ -941,7 +985,7 @@ def panel_anatomy(rows, viz, gff=None, busco=None, groups=None, gkind=None):
 
 
 def build(rows, title, truth_n=None, viz=None, gff=None, busco=None, groups=None,
-          gkind=None, ins=None, haps=None, hapdb=None, hapasg=None):
+          gkind=None, ins=None, haps=None, hapdb=None, hapasg=None, prov=None, nhdr=None):
     viz = viz or {}
     by_cap = defaultdict(list)
     for r in rows:
@@ -993,6 +1037,8 @@ def build(rows, title, truth_n=None, viz=None, gff=None, busco=None, groups=None
       'measurement &mdash; it deliberately has no terminal tick, so an open edge cannot be mistaken '
       'for a called one.</p></div>')
 
+    if prov:
+        A(panel_provenance(prov[0], prov[1], len(rows), nhdr or 0))
     A(panel_haplotypes(rows, haps or {}, hapdb, hapasg))
     A(panel_signature(rows, ins or {}))
     A(panel_locations(rows, by_cap))
@@ -1347,8 +1393,11 @@ def main():
         print("wrote %d pages to %s/  (%d rows, %d columns read by name)"
               % (nf, a.outdir, len(rows), len(hdr)))
         return
+    prov = provenance([("relocate stats", a.stats), ("gene models", a.gff),
+                       ("BUSCO", a.busco), ("homology groups", a.groups),
+                       ("insert stats", a.insert), ("haplotype db", a.hapdb)])
     body = build(rows, "relocate — %s" % title, truth_n, viz, gff, busco, groups,
-                 gkind, ins, haps, a.hapdb, a.assignment)
+                 gkind, ins, haps, a.hapdb, a.assignment, prov, len(hdr))
     out = a.out or (a.stats.replace(".relocate.stats", "") + ".relocate.html")
     with open(out, "w") as fh:
         fh.write("<!doctype html><html lang=en><head><meta charset=utf-8>"
