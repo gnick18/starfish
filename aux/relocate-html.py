@@ -863,10 +863,33 @@ def panel_absent(absent, notes, n_tested):
           '<div class="why">%s</div></div>'
           % (lab, 100.0 * v / max(tot, 1), format(v, ","), 100.0 * v / max(tot, 1), why))
     A('</div>')
-    A('<table class="loc"><tr><th>why there was no power to test</th><th>captains</th></tr>')
+    # SPLIT BY REMEDY, not just by reason. n_comparisons separates the two cleanly and they are
+    # different problems with different fixes -- and neither is "relocate failed" or "your genome
+    # is poor", which is how a bare 81% reads to a user who did not choose these targets.
+    nocmp = [r for r in absent if num(r.get("n_comparisons")) == 0]
+    ran = [r for r in absent if num(r.get("n_comparisons")) > 0]
+    A('<table class="loc"><tr><th>what happened</th><th>captains</th><th>what would change it</th>'
+      '</tr>')
+    A('<tr><td><b>No comparison was possible</b> &mdash; no target genome carried a comparable '
+      'copy</td><td><b>%s</b></td><td><b>A different target set.</b> This is a property of the '
+      'genomes you searched against, not of your genome or of relocate: a captain with no '
+      'comparable copy anywhere in the targets has nothing to be compared with. Add more targets, '
+      'or closer relatives.</td></tr>' % format(len(nocmp), ","))
+    A('<tr><td><b>A comparison ran and could not finish</b></td><td><b>%s</b></td>'
+      '<td><b>Assembly contiguity.</b> The walk reached a contig end or ran out of source sequence '
+      'before it could measure a flank. More targets will not help these; a less fragmented '
+      'assembly will.</td></tr>' % format(len(ran), ","))
+    A('</table>')
+    A('<table class="loc"><tr><th>reason as reported</th><th>captains</th></tr>')
     for why, n in sorted(by.items(), key=lambda kv: -kv[1]):
         A('<tr><td>%s</td><td>%s</td></tr>' % (html.escape(why), format(n, ",")))
     A('</table>')
+    A('<p class="note">&#9888; <b>This percentage is mostly a statement about your SEARCH, not '
+      'about your genome.</b> %s of the untested captains had <b>zero</b> comparisons available, '
+      'so the figure moves with how many and how closely related your target genomes are &mdash; '
+      'searching three distant genomes will leave most captains untested no matter how good the '
+      'assembly is. It is not a quality score and should not be read as one.</p>'
+      % FS_frac(len(nocmp), len(absent)))
     A('<p class="note"><b>These are not captains whose element failed to relocate.</b> Nothing was '
       'measured for them. <b>They must never be pooled with SAME_SITE or CO_LINEAR</b>, which are '
       'measurements, nor counted in a denominator of tested elements &mdash; that is '
