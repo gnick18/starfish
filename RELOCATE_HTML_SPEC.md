@@ -152,7 +152,7 @@ time from N rather than waiting for a corpus run to reveal it.
 Two consequences: the panel can **warn before drawing** rather than after, and the default budget
 can scale with N instead of being a constant tuned to whichever bundle was handy.
 
-### 3.5 What this does NOT change
+### 3.6 What this does NOT change
 
 Every refusal in §4 is a property of the panels, not of how they are serialised, and each must
 survive the port. A client-side renderer makes it *easier* to silently drop rows — a filter that
