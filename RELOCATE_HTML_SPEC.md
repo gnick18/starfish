@@ -469,8 +469,19 @@ storing a subset.
   re-examined even after the tool changes
 - **the GUI reads it**; it is not written *for* the GUI, which is why it must not be a subset
 
-**Sessions are editable — overwrite or save-as, the user's call.** That is cheap and correct, with
-one condition that costs a few lines and prevents the failure this project keeps re-finding: **the
+**Sessions are editable, and the DEFAULT IS SAVE-AS, NOT OVERWRITE.** Writing over a session
+destroys the only re-analysable artifact of a run that may have cost 12 CPU-hours, so it must be
+something the user asks for rather than something they get by not thinking about it:
+
+- **default**: if the target exists, do not write it. Prompt for a new name where there is a TTY;
+  where there is not (a script, a job), **exit non-zero naming `--overwrite`** rather than
+  inventing a name. A silently auto-suffixed file is a second thing to reconcile later.
+- **`--overwrite`**: explicit, and only then.
+
+The header below is what makes an overwrite *recoverable* rather than *safe* — those are different,
+and the default should not rely on the recovery.
+
+That is cheap and correct, with one condition that costs a few lines and prevents the failure this project keeps re-finding: **the
 header must say what produced it.**
 
 ```
