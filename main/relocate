@@ -1306,6 +1306,29 @@ sub Call_breakpoints {
 			# non-Pezizomycotina false positives GOLD. The rule below calls ZERO of them GOLD or
 			# PROVISIONAL, while 13 of 33 starbase-curated gold calls still reach one.
 			#
+			# CONFIRMED BY RUN, 2026-08-16, both controls, all jobs landed. The block below was
+			# written from a prototype; these are the numbers the shipped code produced:
+			#              OLD tier                     NEW tier
+			#   gold       GOLD 16, PROVISIONAL 17      GOLD 8, PROV 5, REPORT_ONLY 4, NOT_A_CALL 11
+			#   non-Pez    GOLD 23, PROVISIONAL 7       NOT_A_CALL 3  (evidence NONE on all 6 sides)
+			# No non-Pezizomycotina call reaches even REPORT_ONLY. The old tier gave its highest
+			# confidence label to 23 of 30 calls that are false by lineage.
+			#
+			# AND THE GATES COST NOTHING MEASURABLE, scored through goldbench_score.py's validated
+			# join rather than a hand-rolled one (I hand-rolled that join twice and it silently
+			# returned 1 match of 28 the second time -- the ome namespaces differ, the key is the
+			# contig ACCESSION). DETECTION at curated boundaries is IDENTICAL before and after:
+			# 50 of 584 attemptable (8.6%); flank 6/36 (16.7%), insert 2/25 (8.0%), unlabelled
+			# 42/523 (8.0%). Only `extra` moved, 26 -> 21 -- every call the gates removed sat at a
+			# locus starbase never curated. The "15% gold cost" quoted earlier was entirely in
+			# unvalidatable calls; zero curated detections were lost.
+			#
+			# flank-curated detection is DOUBLE the other two classes, which answers whether the
+			# approach fundamentally cannot call these or the implementation leaves signal on the
+			# table: it recovers its own modality at twice the base rate, so the gap to 100% is
+			# method headroom. insert-curated boundaries are the class relocate structurally CANNOT
+			# see -- starbase saw an EMPTY SITE, which is presence/ABSENCE, not presence/PRESENCE.
+			#
 			# VOCABULARY IS UNCHANGED (GOLD/PROVISIONAL/REPORT_ONLY/NOT_A_CALL/NEGATIVE) so no
 			# consumer breaks. A DIFFERENT_SITE row with no evidence on either side now reports
 			# tier=NOT_A_CALL, and that DISAGREEMENT between elementCall and tier is the point:
