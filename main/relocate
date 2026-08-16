@@ -974,13 +974,26 @@ sub Call_breakpoints {
 			#                 genomes are simply syntenic here over a distance longer than any
 			#                 element we are willing to call. A real negative, not a failure.
 			#   a break       synteny stopped inside the window. This is the measurement.
-			my (%sideCall, %flankAln, %flankPid, %flankMargin, %ewBlock);
+			my (%sideCall, %flankAln, %flankPid, %flankMargin, %ewBlock, %repeatFrac, %repeatGate);
 			# a window one element wide: the vacant site (or the relocated element) is a LOCUS, so
 			# that is the scale at which "these chunks are the same place" is the right question.
 			my $ewSpan = $opts->{'elsewherespan'} || $maxElementLength;
 			foreach my $side ('L', 'R') {
 				my $r = $res{$side};
 				$ewBlock{$side} = Elsewhere_block($r->{'elsewhereAt'}, $ewSpan);
+				# THE GATED QUANTITY IS EMITTED, so no sweep has to infer it from a column NAME.
+				# This exists because a threshold was tuned against `elsewhere` while the gate
+				# compared `ewBlock` -- both are per-side counts of the flank turning up away from
+				# the element, both are in this file, and they are not the same number. The sweep
+				# and the code agreed with each other on nothing and the error survived two
+				# re-measurements, because every check was a check of the RESULT rather than of the
+				# INSTRUMENT. repeatFrac is the exact value --minblockfrac compares; repeatGate is
+				# the verdict it reached. A sweep reads these and cannot pick the wrong column,
+				# because after this there is only one.
+				$repeatFrac{$side} = ($r->{'elsewhereBeyond'} > 0)
+				                   ? sprintf("%.4f", $ewBlock{$side} / $r->{'elsewhereBeyond'})
+				                   : '.';
+				$repeatGate{$side} = 'NOT_REACHED';   # overwritten below iff the gate is evaluated
 				if ($r->{'stopReason'} eq 'contig_edge') {
 					$sideCall{$side} = 'UNSCORABLE';
 					# distinguish "this contig happened to end" from "this assembly could never
@@ -1082,6 +1095,7 @@ sub Call_breakpoints {
 						# 0.5 removes 77% of the control's positives for 12% of gold, against 53%
 						# for 3% from the count ceiling. Both are kept: they fail differently, and a
 						# flank scattered over 39 blocks is a repeat whether or not it clears a count.
+						$repeatGate{$side} = 'SCATTERED';
 						$sideCall{$side} = 'FLANK_REPETITIVE';
 						push @warn, sprintf("%s:flank_scattered(%d_of_%d_blocks=%.2f)",
 						                    $side, $ewBlock{$side}, $r->{'elsewhereBeyond'},
@@ -1114,10 +1128,12 @@ sub Call_breakpoints {
 						# untestable states rather than the weak ones. FLANK_ABSENT means the flank
 						# was not found. This means it was found so often that finding it says
 						# nothing -- a non-informative side must not supply half of a boundary call.
+						$repeatGate{$side} = 'OVER_COUNT';
 						$sideCall{$side} = 'FLANK_REPETITIVE';
 						push @warn, sprintf("%s:flank_repetitive(%d_blocks_over_%d)",
 						                    $side, $ewBlock{$side}, $opts->{'maxelsewhere'});
 					} elsif ($ewBlock{$side} >= $opts->{'minelsewhere'}) {
+						$repeatGate{$side} = 'PASS';
 						# the flank IS in this genome, just not next to the element. Positive evidence.
 						# GATED ON A BLOCK, NOT A COUNT. The old test was elsewhereBeyond > 0: a
 						# SINGLE 5 kb chunk hitting anywhere in the target genome was enough to call
@@ -1382,6 +1398,10 @@ sub Call_breakpoints {
 				# never reached the output. Emitted append-only; idx 0-51 are unchanged.
 				flankPidL   => (defined $flankPid{'L'} ? $flankPid{'L'} : '.'),
 				flankPidR   => (defined $flankPid{'R'} ? $flankPid{'R'} : '.'),
+				repeatFracL => (defined $repeatFrac{'L'} ? $repeatFrac{'L'} : '.'),
+				repeatFracR => (defined $repeatFrac{'R'} ? $repeatFrac{'R'} : '.'),
+				repeatGateL => (defined $repeatGate{'L'} ? $repeatGate{'L'} : '.'),
+				repeatGateR => (defined $repeatGate{'R'} ? $repeatGate{'R'} : '.'),
 				flankAlnL   => ($flankAln{'L'} || 0),
 				flankAlnR   => ($flankAln{'R'} || 0),
 				nHopsL      => $res{'L'}->{'nHops'},
@@ -2599,10 +2619,10 @@ sub Print_stats {
 	# was elementCall(28) reading sideCallR, and since those share a vocabulary (DIFFERENT_SITE /
 	# SAME_SITE / UNSCORABLE) it yields wrong values with no exception raised anywhere.
 	# Anything new goes AFTER idx 40. Never in the middle.
-	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\tflankAlnL\tflankAlnR\tnHopsL\tnHopsR\trefinedL\trefinedR\tcapAnchors\tintCov\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\tnResumes\tresumeShiftBp\tmaxResumeGapBp\tewBlockL\tewBlockR\ttier\tunresolvedSide\tunresolvedReason\tunresolvedSpanBp\thopContinuesBpL\thopContinuesBpR\thopContigsL\thopContigsR\tnGapCrossL\tnGapCrossR\tgapCrossBpL\tgapCrossBpR\tgapShiftBpL\tgapShiftBpR\tgapRefusedL\tgapRefusedR\tflankPidL\tflankPidR\n";
+	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\tflankAlnL\tflankAlnR\tnHopsL\tnHopsR\trefinedL\trefinedR\tcapAnchors\tintCov\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\tnResumes\tresumeShiftBp\tmaxResumeGapBp\tewBlockL\tewBlockR\ttier\tunresolvedSide\tunresolvedReason\tunresolvedSpanBp\thopContinuesBpL\thopContinuesBpR\thopContigsL\thopContigsR\tnGapCrossL\tnGapCrossR\tgapCrossBpL\tgapCrossBpR\tgapShiftBpL\tgapShiftBpR\tgapRefusedL\tgapRefusedR\tflankPidL\tflankPidR\trepeatFracL\trepeatFracR\trepeatGateL\trepeatGateR\n";
 	my %tally;
 	foreach my $c (@{$calls}) {
-		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'flankAlnL'}, $c->{'flankAlnR'}, $c->{'nHopsL'}, $c->{'nHopsR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'intCov'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}, $c->{'nResumes'}, $c->{'resumeShiftBp'}, $c->{'maxResumeGapBp'}, $c->{'ewBlockL'}, $c->{'ewBlockR'}, $c->{'tier'}, $c->{'unresolvedSide'}, $c->{'unresolvedReason'}, $c->{'unresolvedSpanBp'}, $c->{'hopContinuesBpL'}, $c->{'hopContinuesBpR'}, $c->{'hopContigsL'}, $c->{'hopContigsR'}, $c->{'nGapCrossL'}, $c->{'nGapCrossR'}, $c->{'gapCrossBpL'}, $c->{'gapCrossBpR'}, $c->{'gapShiftBpL'}, $c->{'gapShiftBpR'}, $c->{'gapRefusedL'}, $c->{'gapRefusedR'}, $c->{'flankPidL'}, $c->{'flankPidR'}), "\n";
+		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'flankAlnL'}, $c->{'flankAlnR'}, $c->{'nHopsL'}, $c->{'nHopsR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'intCov'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}, $c->{'nResumes'}, $c->{'resumeShiftBp'}, $c->{'maxResumeGapBp'}, $c->{'ewBlockL'}, $c->{'ewBlockR'}, $c->{'tier'}, $c->{'unresolvedSide'}, $c->{'unresolvedReason'}, $c->{'unresolvedSpanBp'}, $c->{'hopContinuesBpL'}, $c->{'hopContinuesBpR'}, $c->{'hopContigsL'}, $c->{'hopContigsR'}, $c->{'nGapCrossL'}, $c->{'nGapCrossR'}, $c->{'gapCrossBpL'}, $c->{'gapCrossBpR'}, $c->{'gapShiftBpL'}, $c->{'gapShiftBpR'}, $c->{'gapRefusedL'}, $c->{'gapRefusedR'}, $c->{'flankPidL'}, $c->{'flankPidR'}, $c->{'repeatFracL'}, $c->{'repeatFracR'}, $c->{'repeatGateL'}, $c->{'repeatGateR'}), "\n";
 		$tally{$c->{'elementCall'}}++;
 	}
 	close($OUT);
