@@ -229,12 +229,37 @@ Grant's design. One page per query genome; the entry point a user actually lands
    *no SC assignment*, never as unclassified.
 4. **An antiSMASH-style track**, one button per captain, positioned along the contig.
 5. **Click a captain →** its evidence:
-   - **insert**, **relocate**, or **neither** — and *neither is displayed*, not hidden. Negative
-     and absent evidence are the point, and they are different from each other:
-     `insert` silent = **unobservable** (no failure channel);
-     `relocate` UNSCORABLE = **asked, not resolved**;
-     `relocate` SAME_SITE = **asked, resolved, no movement**.
-     Three states, never one "no evidence" bucket.
+   - **insert**, **relocate**, or **neither** — and *neither is displayed*, not hidden. But
+     "no evidence" is **four** facts, not one, and collapsing them undoes the distinction the rest
+     of this page exists to keep:
+
+     | state | means | remedy |
+     |---|---|---|
+     | insert **silent** | **UNOBSERVABLE** — insert has no failure channel | none available |
+     | relocate **asked, not resolved** | see substructure below | depends on the reason |
+     | relocate **SAME_SITE** | asked, resolved, **no movement** | none needed — a result |
+     | relocate **DIFFERENT_SITE**/`_WEAK`/`PARTIAL_COPY` | positive evidence | — |
+
+     **The unresolved row has substructure and it must be shown**, because the reasons have
+     different remedies. Present in local data:
+
+     - `FLANK_UNTESTABLE` (860 sides) — no sequence to measure; the assembly ran out
+     - `FLANK_ABSENT` (72) — flank searched, not found
+     - `unresolvedReason=flank_window_truncated` (62) — the contig ended inside the window
+
+     **Not yet in any local output**: `FLANK_REPETITIVE` (measured, but the flank is scattered so
+     it localises nothing) and `both_sides_uninformative`. Those come from the gated arms. **The
+     page must treat their absence as "not yet emitted", never as "does not occur"** — the same
+     rule as everywhere else here, and the reason to write the renderer against the vocabulary
+     rather than against the values that happen to be present.
+
+     **insert is upstream v1.1.0 and untouched** (`git log -- main/insert` → `2e9967b`), with 24
+     bare drop sites and no record at any of them. A failure channel is planned but not before the
+     corpus lands, and it is a classification job rather than a print statement: a channel that
+     lumped 24 reasons into one bucket would recreate the problem at lower resolution. **Until
+     then the page cannot manufacture a distinction the tool does not record** — and a home page
+     built around these states will not need rearranging when insert gains its own.
+
    - the **extracted locus** around it, with the core domains we searched for highlighted and the
      captain highlighted.
 6. **Zoomable, clickable browser** over that locus.
