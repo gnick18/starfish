@@ -895,6 +895,38 @@ def panel_absent(absent, notes, n_tested):
       'measurements, nor counted in a denominator of tested elements &mdash; that is '
       '<code>.relocate.absent</code>&rsquo;s own rule, quoted from its header, and this panel '
       'exists to keep it visible rather than in a file nobody opens.</p>')
+    # ACTIONABLE: the natural next step from "this captain was not tested" is to ask again, just
+    # that one, against a better target set. Verified by the engine lane that a one-row BED gives
+    # byte-identical output to the full run for that captain -- the prefilter scout retires
+    # captains on their own chunks and Rollup_captains is per-captain by construction.
+    #
+    # The BED line is pulled with grep from the user's OWN --bed rather than reconstructed here:
+    # .relocate.absent carries captainID / n_comparisons / why_no_power and NO COORDINATES, so any
+    # coordinates on this page would be from a different file than the one relocate was given.
+    if nocmp:
+        A('<div class="panel" style="border:0;padding:0"><h2>Asking again about one captain</h2>')
+        A('<p class="note">A captain with <b>no comparable copy in these targets</b> is the case '
+          'worth re-asking with more, or closer, relatives. Re-running <b>one</b> captain is cheap '
+          '&mdash; a slow genus is slow because of thousands of comparisons, not one:</p>')
+        A('<pre class="cmd">grep -w %s YOUR_CAPTAINS.bed &gt; one.bed\n'
+          'starfish relocate -b one.bed -a YOUR_ASSEMBLIES.tsv -d YOUR_BLASTDB \\\n'
+          '    -i %s -x %s_recheck -o recheck/</pre>'
+          # -i is a PLACEHOLDER, never inferred. It is whatever idtag the original run used, and
+          # deriving it from the captain ID gives "BCR" for aspche1_BCR86530.1 -- a wrong value
+          # that looks right, which is worse than an obvious blank. Same reason the BED line is
+          # grepped rather than reconstructed.
+          % (html.escape(nocmp[0].get("captainID", "CAPTAIN_ID")),
+             "YOUR_IDTAG",
+             html.escape(nocmp[0].get("captainID", "captain"))))
+        A('<p class="note">The BED line is pulled from <b>your own <code>--bed</code></b> rather '
+          'than printed here, because <code>.relocate.absent</code> carries no coordinates &mdash; '
+          'any it showed would come from a different file than the one relocate was given.</p>')
+        A('<p class="note">&#9888; <b>A re-run of one captain has a denominator of one.</b> Its '
+          '&ldquo;0 of 1 untested&rdquo; is correct and is <b>not</b> comparable with the '
+          '&ldquo;%s&rdquo; above &mdash; do not read the two coverage figures side by side.</p>'
+          % FS_frac(len(absent), n_tested + len(absent)))
+        A('</div>')
+
     A('<p class="note">A captain <i>absent from that file</i> is also not automatically '
       'boundary-evidenced: a copy at the SAME site confirms the element exists but yields no edge, '
       'because presence/presence locates a boundary only where two copies stop sharing '
@@ -1233,6 +1265,9 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:%(muted)s;
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 .dim{color:%(muted)s}
 .axl{font:10px ui-monospace,SFMono-Regular,Menlo,monospace}
+.cmd{background:#f3f3f1;border:1px solid %(grid)s;border-radius:6px;padding:10px 12px;
+ font:11.5px ui-monospace,SFMono-Regular,Menlo,monospace;overflow-x:auto;margin:8px 0 0;
+ white-space:pre}
 .anat{border-top:1px solid %(grid)s;padding:10px 0 4px}
 .anathead{display:flex;gap:10px;align-items:baseline;margin:0 0 2px}
 .who2{font:11.5px ui-monospace,SFMono-Regular,Menlo,monospace;fill:%(ink)s}
