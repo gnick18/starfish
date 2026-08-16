@@ -1,5 +1,31 @@
 # relocate HTML output — design spec
 
+> ## SCOPE (Grant, 2026-08-16): this is an OPTIONAL, USEFUL GUI. Nothing more.
+>
+> The real deliverables are relocate's tables — `.stats`, `.bed`, `.absent`, `.captains.tsv`.
+> Those already exist, are correct, and are what any analysis should be built on. **This HTML is a
+> convenience layer over them and must never become a dependency.** A user who ignores it loses
+> nothing.
+>
+> **I over-built what follows.** Sections 9 (hosting) and 10 (three modes) design a platform for
+> something that should be a directory of files you can open. They are kept as recorded thinking,
+> **not as a plan**, and are DEFERRED.
+>
+> **What the scope actually implies, and it collapses most of the above:**
+>
+> 1. **Precompute to JSON beside the existing outputs.** Measured: 183 B/row against 2,355 B/row as
+>    markup. Per query genome that is 3,495 files of ~8 KB — the file-count problem was only ever
+>    the per-CAPTAIN grain (40,689), and nothing requires that grain.
+> 2. **No custom server needed.** `python -m http.server` in the output directory already works and
+>    is a command every user has. If the pages fetch their JSON slices, "run a local server
+>    yourself" costs us **zero lines of code** — it just has to not be broken by being served.
+> 3. **Small runs stay one self-contained file**, slice inlined, no fetch, no server. That is the
+>    common case and the one that gets shared.
+> 4. **Nothing is hosted** until someone asks twice.
+>
+> The one thing that survives from the long version unchanged: the panel refusals in §4. Those are
+> about not misrepresenting the input, and they cost nothing to keep at any scale.
+
 What ships with starfish when a user runs `relocate`. Not paper figures; the tool's own output.
 
 Status: panels built and working on real data. **Scale is unsolved and is the blocker.** This
