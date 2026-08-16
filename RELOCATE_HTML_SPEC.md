@@ -130,12 +130,27 @@ Four loci is trivial with the machinery track and 5.7 KB with a real annotation.
 Client-side rendering makes 3 and 4 nearly free — ribbons are derived from gene lists already
 loaded, so re-anchoring is a redraw with no new data and no new file.
 
-**WHAT I CANNOT SIZE YET, stated rather than guessed.** The gold bundle gives median 1 target locus
-per captain, p99 4, max 4 — no captain over 8, so ribbons are a non-problem there. But that bundle
-is 37 target genomes; production runs Aspergillus against ~200, and the corpus output is not local.
-**The default budget must therefore be set from a corpus run, not from this.** Until then it should
-be generous and visible rather than tight and silent: a budget that never binds costs nothing,
-while one tuned to a 37-genome bundle would quietly truncate the case it exists for.
+**THE BUDGET IS ARITHMETIC, NOT A GUESS — corrected after checking an older run.** I first wrote
+that this could not be sized without a corpus run. Wrong: a captain cannot appear in more target
+loci than there are target genomes, so the worst case is bounded by the run's own parameters,
+which the run already knows.
+
+| run | target genomes | max loci observed |
+|---|---|---|
+| gold bundle | 37 | 4 |
+| `vsinsert_out` (885 rows, 307 captains) | 7 | **7 — every genome** |
+
+`vsinsert_out` is the informative one: its maximum equals its genome count, i.e. the bound is
+reached in practice. So for a run against N targets the worst case per captain is
+
+    ribbons_max = (N - 1) x genes_per_locus
+
+At Aspergillus scale (~200 targets, ~20 genes with a full GFF3) that is **~4,000 ribbons ≈ 380 KB
+for a single captain** — which is the number the budget exists for, and it is computable at render
+time from N rather than waiting for a corpus run to reveal it.
+
+Two consequences: the panel can **warn before drawing** rather than after, and the default budget
+can scale with N instead of being a constant tuned to whichever bundle was handy.
 
 ### 3.5 What this does NOT change
 
