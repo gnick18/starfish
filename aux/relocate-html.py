@@ -809,6 +809,77 @@ def panel_provenance(prov, when, nrows, ncols):
     return "".join(P)
 
 
+def read_absent(path):
+    """relocate's `.relocate.absent` -- the failure channel `insert` does not have.
+
+    THE FILE STATES ITS OWN CONTRACT IN ITS HEADER and this panel enforces it verbatim: these
+    captains "were NOT tested ... nothing was measured. Never pool them with SAME_SITE or
+    CO_LINEAR, which are measurements, nor count them in a denominator of tested elements."
+
+    Nothing has rendered it until now, which means every page this lane has shipped showed the
+    tested population as if it were the population. On the gold bundle the untested set is roughly
+    FOUR TIMES the tested one.
+    """
+    rows, hdr, notes = [], None, []
+    if not path or not os.path.exists(path):
+        return rows, notes
+    for line in open(path):
+        line = line.rstrip("\n")
+        if line.startswith("#"):
+            notes.append(line.lstrip("# "))
+            continue
+        f = line.split("\t")
+        if hdr is None:
+            hdr = f
+            continue
+        if len(f) >= len(hdr):
+            rows.append(dict(zip(hdr, f)))
+    return rows, notes
+
+
+def panel_absent(absent, notes, n_tested):
+    """The denominator panel: what was never asked, beside what was answered."""
+    P = []
+    A = P.append
+    A('<div class="panel"><h2>Not tested &mdash; the denominator</h2>')
+    if not absent:
+        A('<p class="note"><b>No <code>.relocate.absent</code> supplied</b>, so the untested '
+          'population is unknown for this page. That is a missing input, not a finding that every '
+          'captain was tested &mdash; and the two look identical without this file.</p></div>')
+        return "".join(P)
+    by = defaultdict(int)
+    for r in absent:
+        by[r.get("why_no_power", "(unstated)")] += 1
+    n_abs = len(absent)
+    tot = n_abs + n_tested
+    A('<div class="bars">')
+    for lab, v, why in (("captains TESTED", n_tested,
+                         "a comparison ran and produced a call"),
+                        ("captains NOT TESTED", n_abs,
+                         "no comparison ran; nothing was measured")):
+        A('<div class="bar"><div class="lab">%s</div>'
+          '<div class="track"><div class="fill" style="width:%.1f%%"></div></div>'
+          '<div class="val">%s <span class="pct">%.0f%%</span></div>'
+          '<div class="why">%s</div></div>'
+          % (lab, 100.0 * v / max(tot, 1), format(v, ","), 100.0 * v / max(tot, 1), why))
+    A('</div>')
+    A('<table class="loc"><tr><th>why there was no power to test</th><th>captains</th></tr>')
+    for why, n in sorted(by.items(), key=lambda kv: -kv[1]):
+        A('<tr><td>%s</td><td>%s</td></tr>' % (html.escape(why), format(n, ",")))
+    A('</table>')
+    A('<p class="note"><b>These are not captains whose element failed to relocate.</b> Nothing was '
+      'measured for them. <b>They must never be pooled with SAME_SITE or CO_LINEAR</b>, which are '
+      'measurements, nor counted in a denominator of tested elements &mdash; that is '
+      '<code>.relocate.absent</code>&rsquo;s own rule, quoted from its header, and this panel '
+      'exists to keep it visible rather than in a file nobody opens.</p>')
+    A('<p class="note">A captain <i>absent from that file</i> is also not automatically '
+      'boundary-evidenced: a copy at the SAME site confirms the element exists but yields no edge, '
+      'because presence/presence locates a boundary only where two copies stop sharing '
+      'sequence.</p>')
+    A('</div>')
+    return "".join(P)
+
+
 def read_viz(path):
     """relocate's own .relocate.viz.bed: contig, start, end, name, type, strand, group.
 
@@ -985,7 +1056,8 @@ def panel_anatomy(rows, viz, gff=None, busco=None, groups=None, gkind=None):
 
 
 def build(rows, title, truth_n=None, viz=None, gff=None, busco=None, groups=None,
-          gkind=None, ins=None, haps=None, hapdb=None, hapasg=None, prov=None, nhdr=None):
+          gkind=None, ins=None, haps=None, hapdb=None, hapasg=None, prov=None, nhdr=None,
+          absent=None, absnotes=None):
     viz = viz or {}
     by_cap = defaultdict(list)
     for r in rows:
@@ -1039,6 +1111,7 @@ def build(rows, title, truth_n=None, viz=None, gff=None, busco=None, groups=None
 
     if prov:
         A(panel_provenance(prov[0], prov[1], len(rows), nhdr or 0))
+    A(panel_absent(absent or [], absnotes or [], len({r['captainID'] for r in rows})))
     A(panel_haplotypes(rows, haps or {}, hapdb, hapasg))
     A(panel_signature(rows, ins or {}))
     A(panel_locations(rows, by_cap))
@@ -1349,6 +1422,8 @@ def main():
                     help="shipped haplotype reference (db/haplotypes.sqlite). Resolves this run's\n                         captains against known haplotypes.")
     ap.add_argument("--assignment", default="k510_j005_i15",
                     help="which assignment in --hapdb to resolve against. Required because a\n                         haplotype is meaningless without the clustering that produced it.")
+    ap.add_argument("--absent", default=None,
+                    help=".relocate.absent -- the captains that were NOT TESTED. Without it the\n                         page shows the tested population as if it were the population.")
     ap.add_argument("--insert", default=None,
                     help="starfish insert .insert.stats -- draws the empty-site "
                          "signature beside relocate's. Captain-keyed, so it joins "
@@ -1374,6 +1449,8 @@ def main():
     gff = read_gff(a.gff)
     groups, gkind = read_groups(a.groups)
     ins = read_insert(a.insert)
+    absent, absnotes = read_absent(
+        a.absent or a.stats.replace('.relocate.stats', '.relocate.absent'))
     haps = hap_lookup(a.hapdb, a.assignment, sorted({r["captainID"] for r in rows}))
     busco = set()
     if a.busco and os.path.exists(a.busco):
@@ -1397,7 +1474,8 @@ def main():
                        ("BUSCO", a.busco), ("homology groups", a.groups),
                        ("insert stats", a.insert), ("haplotype db", a.hapdb)])
     body = build(rows, "relocate — %s" % title, truth_n, viz, gff, busco, groups,
-                 gkind, ins, haps, a.hapdb, a.assignment, prov, len(hdr))
+                 gkind, ins, haps, a.hapdb, a.assignment, prov, len(hdr),
+                 absent, absnotes)
     out = a.out or (a.stats.replace(".relocate.stats", "") + ".relocate.html")
     with open(out, "w") as fh:
         fh.write("<!doctype html><html lang=en><head><meta charset=utf-8>"
