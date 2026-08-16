@@ -439,68 +439,55 @@ returned with the slice**, never recomputed by the client from what it happened 
 
 ---
 
-## 11. A SESSION FILE, not a rendering cache — the cblaster/clinker pattern
+## 11. A PARAMETER SIDECAR, not a session file — the engine lane's counter-proposal, adopted
 
-Grant: *"then you can re-check or analyze the old runs with the jsons"*, and *"cblaster and clinker
-do this"*. Both save a session (`clinker -s session.json`, cblaster `--session`) so re-plotting,
-re-filtering and re-summarising never repeat the expensive step. That is the right model here, and
-users in this ecosystem already expect it.
+I proposed `<prefix>.relocate.session.json.gz` carrying every column and row, on the cblaster /
+clinker precedent. **The engine lane's counter is better and I have adopted it.**
 
-**It corrects §3.1.** That section said to carry "only the 17 of 55 columns that are ever drawn" —
-which is a rendering cache, and it is the same mistake as storing a verdict without its inputs: a
-subset chosen today encodes today's views, and the next question reads a column I dropped.
+**Why mine was wrong.** `.relocate.stats` already carries all 64 columns — raw *and* derived. So a
+session file duplicating every row preserves something that already exists, and **a second copy of
+the same rows in a second format is how the two drift.** The gap was never the data. It was the
+**provenance of the derived half**: `relocate:328` prints the parameter block to stdout, which on
+CHTC goes to a `relocate.log` inside the job sandbox and is never transferred. Nothing in any
+output file records what `--minblockfrac` or `--maxelsewhere` were when the derived columns were
+computed.
 
-**Measured, and the full set is affordable:**
+I sized a 5.6 MB artifact to solve a few-KB problem.
 
-| | per row | corpus (157,253 rows) |
-|---|---|---|
-| drawn subset, 17 cols | 161 B | 25.3 MB |
-| **full, all 53 cols** | 457 B | **71.9 MB** |
-| **full, gzipped** | **35 B** | **5.6 MB** |
-| (source `.stats` TSV) | — | 54.7 MB |
-
-Full costs 2.8× the subset and **gzipped is a tenth of the TSV it came from**. There is no case for
-storing a subset.
-
-**So: `<prefix>.relocate.session.json.gz` — every column, every row, beside the existing tables.**
-
-- **re-analysis without re-running**: new thresholds, new tiers, new panels, all offline
-- **old runs stay openable** — the point Grant is making. A session from a previous corpus can be
-  re-examined even after the tool changes
-- **the GUI reads it**; it is not written *for* the GUI, which is why it must not be a subset
-
-**Sessions are editable, and the DEFAULT IS SAVE-AS, NOT OVERWRITE.** Writing over a session
-destroys the only re-analysable artifact of a run that may have cost 12 CPU-hours, so it must be
-something the user asks for rather than something they get by not thinking about it:
-
-- **default**: if the target exists, do not write it. Prompt for a new name where there is a TTY;
-  where there is not (a script, a job), **exit non-zero naming `--overwrite`** rather than
-  inventing a name. A silently auto-suffixed file is a second thing to reconcile later.
-- **`--overwrite`**: explicit, and only then.
-
-The header below is what makes an overwrite *recoverable* rather than *safe* — those are different,
-and the default should not rely on the recovery.
-
-That is cheap and correct, with one condition that costs a few lines and prevents the failure this project keeps re-finding: **the
-header must say what produced it.**
+**What ships instead — `<prefix>.relocate.run.json`, a few KB:**
 
 ```
-session header:  tool version · input paths + sha256 · parameters that produced the DERIVED
-                 columns · parent session id, if this one was derived from another
+tool          version, git sha of main/relocate
+inputs        every -a / -d / -b / --insert path, with sha256 + byte count
+parameters    EVERY option AS RESOLVED, including defaults the user never typed
+              (--minblockfrac 0.5 and --maxelsewhere 50 are defaults; a run that does not
+               record them cannot be distinguished from one predating them)
+describes     the .stats file this run produced, with ITS sha256
+geometry_warning   gates and tiers re-score offline; srcBegin/srcEnd do not
 ```
 
-Why those four and not more: the raw columns never change under a re-score, so any derived verdict
-is recoverable **as long as you know the parameters that made it**. With the header, overwriting is
-safe — the original verdicts re-derive. Without it, two sessions with the same filename and
-different thresholds are indistinguishable, and overwriting silently destroys the ability to
-compare. **A session that cannot name its parameters is a table of opinions.**
+**The sha256 binding is the load-bearing part.** It makes *"is this parameter file the one that
+produced this table?"* **answerable rather than assumed**. Two files can be separated; a hash makes
+that separation detectable, which is the property self-containment was buying.
 
-`parent` matters because a re-scored session is not a new run and must not look like one. It is the
-same distinction as `element_set`: the derived thing coexists with what it came from rather than
-replacing it.
+**Not in the `.stats` header**, and for a reason already paid for: line 1 is a `#` header and
+consumers do `head -1`. Prepending banner lines broke every bare `readline()` consumer of
+`taxonomy_master.tsv`. A sidecar avoids re-learning that.
 
-**What it cannot do, and must say so.** Gates and tiers are pure functions of the raw columns and
-re-score offline. **Geometry does not** — `srcBegin`/`srcEnd` move with the walk, so a session
-cannot be re-scored for anything that changes boundary-finding (`--resume`, `--length`,
-refinement). A session records a run; it does not substitute for one. That belongs in the session
-header beside the input hashes, not in this document.
+**No post-hoc reconstruction.** Writing the sidecar from `.stats` after the fact would have to
+*infer* the parameters — the same "reconstruct the contract by parsing" problem as deriving
+de-novo-ness from `_tyr12`. It is emitted by the run that knows them, or not at all.
+
+### What this lane owes in return
+
+The GUI must **verify the binding, not merely display it.** The provenance panel currently prints
+input hashes; when a `run.json` is present it should re-hash the `.stats` it was given and state
+plainly whether it matches the one the sidecar describes:
+
+- **match** — parameters shown, and they are the parameters that produced these rows
+- **mismatch** — say so loudly; a page showing parameters from a *different* run is worse than one
+  showing none, because it looks sourced
+- **absent** — parameters unknown, stated as unknown
+
+That is the same rule as everywhere else here: an unverified claim must not render as a verified
+one.
