@@ -366,3 +366,47 @@ clustering that produced it.
 be static, what it does about versioned artifacts, whether it wants a server-side index. The bar is
 above: static, no fetch-to-render, offline-capable locally, version in the URL. Worth checking
 those against it before committing, rather than designing around a platform I have not read.
+
+---
+
+## 10. THREE MODES — and the local server is what dissolves §2
+
+Grant: *"is a website easier than getting everything in an HTML? But we NEED a way of running a
+local server yourself for the optional GUI."* The second half answers the first, and it changes
+the architecture more than hosting does.
+
+**A local server dissolves the scale problem outright.** Everything in §2 — 313 MB, 2.2 GB RSS,
+160,749 files — is a consequence of having to put the whole run in files up front. A server serves
+the slice that was asked for: the 157,253-row corpus becomes a query, zoom becomes a range request,
+and search becomes a `WHERE` clause instead of an inlined index.
+
+**And the "no fetches" rule does not apply to localhost.** §9's rule was about a *remote* host,
+where a fetch discloses what a user is looking at. Against `127.0.0.1` nothing leaves the machine,
+so the constraint that forces everything inline simply is not present in this mode.
+
+**Zero new dependencies.** `http.server`, `sqlite3`, `json`, `gzip` are all stdlib, and starfish
+already requires Python. `starfish serve` adds a mode, not a stack.
+
+### The three modes, and what each is FOR
+
+| mode | job | scale | network |
+|---|---|---|---|
+| **static HTML** | share, attach to a paper, archive | small runs; the §3 client-side port makes this practical | none, ever |
+| **`starfish serve`** | the GUI: browse, zoom, search a full corpus | **unbounded** — serves slices | localhost only |
+| **hosted companion** | the reference haplotype browser | fixed, ours | public, read-only |
+
+**Not either/or, and static is not the fallback.** Static HTML is the only mode that survives
+having no Python, no network, and five years — it is what you attach to a manuscript or hand to a
+reviewer. The server is the only mode that handles a corpus. Each is the wrong tool for the
+other's job.
+
+**What this reorders.** §3's client-side port is still worth doing and is still a precondition for
+the zoomable browser — but its *urgency* drops, because the corpus case is now served rather than
+serialised. The port makes static output shareable at reasonable sizes; the server makes the corpus
+usable at all. They are complementary rather than competing, and the server is the smaller build.
+
+**One thing the server must not quietly gain.** Every refusal in §4 is currently enforced at render
+time in one place. A server splits rendering across endpoints, and it becomes easy for a filter to
+drop rows server-side without the denominator readout ever seeing them — the very failure §3.6
+warns about, one layer deeper. **The denominator must be computed by the query that filters, and
+returned with the slice**, never recomputed by the client from what it happened to receive.
