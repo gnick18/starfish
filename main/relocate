@@ -116,6 +116,11 @@ Optional:
                            (default: 50000)
 --growth            INT    factor the radius grows by each round.
                            (default: 4)
+--insert            PATH   a `starfish insert` output directory (or a single .insert.stats).
+                           Where insert RESOLVED an element for the same captain, its
+                           empty-site boundary is reported alongside this run's
+                           flank-divergence boundary as CORROBORATION. It NEVER gates:
+                           a captain insert did not resolve is still walked in full.
 --prefilter                run a round-0 scout that searches ONLY the captain chunks,
                            and confine every later round to the target genomes that
                            scout actually hit. Call_breakpoints will not emit a row
@@ -274,6 +279,7 @@ main: {
 		'minelsewhere=i',
 		'maxelsewhere=i',
 		'minblockfrac=f',
+		'insert=s',
 		'elsewherespan=i',
 		'maxgapbp=i',
 		'resume!',
@@ -1475,6 +1481,21 @@ sub Call_breakpoints {
 				repeatGateR => (defined $repeatGate{'R'} ? $repeatGate{'R'} : '.'),
 				evidenceL   => (defined $evid{'L'} ? $evid{'L'} : '.'),
 				evidenceR   => (defined $evid{'R'} ? $evid{'R'} : '.'),
+				# CORROBORATION BY AN INDEPENDENT MODALITY, reported and never gated. insert's
+				# boundary comes from an EMPTY SITE and this one from FLANK DIVERGENCE, against
+				# DIFFERENT partner genomes, so agreement is two methods concurring rather than
+				# one tool agreeing with itself. NOT_CHECKED and INSERT_UNRESOLVED are kept
+				# APART on purpose: the first means --insert was not supplied, the second that it
+				# was and this captain was not among the elements insert resolved. Collapsing
+				# them would recreate the silence-versus-absence conflation that makes insert's
+				# own output unable to state a denominator.
+				insertSupport => (!$opts->{'insertBoundary'}) ? 'NOT_CHECKED'
+				               : (exists $opts->{'insertBoundary'}{$captainID}) ? 'CORROBORATED'
+				               :                                                 'INSERT_UNRESOLVED',
+				insertDeltaB  => ($opts->{'insertBoundary'} && exists $opts->{'insertBoundary'}{$captainID})
+				               ? abs($srcLeft  - $opts->{'insertBoundary'}{$captainID}[0]) : '.',
+				insertDeltaE  => ($opts->{'insertBoundary'} && exists $opts->{'insertBoundary'}{$captainID})
+				               ? abs($srcRight - $opts->{'insertBoundary'}{$captainID}[1]) : '.',
 				flankAlnL   => ($flankAln{'L'} || 0),
 				flankAlnR   => ($flankAln{'R'} || 0),
 				nHopsL      => $res{'L'}->{'nHops'},
@@ -2692,10 +2713,10 @@ sub Print_stats {
 	# was elementCall(28) reading sideCallR, and since those share a vocabulary (DIFFERENT_SITE /
 	# SAME_SITE / UNSCORABLE) it yields wrong values with no exception raised anywhere.
 	# Anything new goes AFTER idx 40. Never in the middle.
-	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\tflankAlnL\tflankAlnR\tnHopsL\tnHopsR\trefinedL\trefinedR\tcapAnchors\tintCov\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\tnResumes\tresumeShiftBp\tmaxResumeGapBp\tewBlockL\tewBlockR\ttier\tunresolvedSide\tunresolvedReason\tunresolvedSpanBp\thopContinuesBpL\thopContinuesBpR\thopContigsL\thopContigsR\tnGapCrossL\tnGapCrossR\tgapCrossBpL\tgapCrossBpR\tgapShiftBpL\tgapShiftBpR\tgapRefusedL\tgapRefusedR\tflankPidL\tflankPidR\trepeatFracL\trepeatFracR\trepeatGateL\trepeatGateR\tevidenceL\tevidenceR\n";
+	print $OUT "#captainID\tsrcGenome\tsrcContig\tsrcBegin\tsrcEnd\tsrcStrand\tsharedSpan\ttgtGenome\ttgtContig\ttgtBegin\ttgtEnd\tnColinearL\tnColinearR\tbeyondL\tbeyondR\telsewhereL\telsewhereR\tflankAlnL\tflankAlnR\tnHopsL\tnHopsR\trefinedL\trefinedR\tcapAnchors\tintCov\tsideCallL\tsideCallR\tsiteCall\telementCall\tmeasuredL\tmeasuredR\twarnings\tnResumes\tresumeShiftBp\tmaxResumeGapBp\tewBlockL\tewBlockR\ttier\tunresolvedSide\tunresolvedReason\tunresolvedSpanBp\thopContinuesBpL\thopContinuesBpR\thopContigsL\thopContigsR\tnGapCrossL\tnGapCrossR\tgapCrossBpL\tgapCrossBpR\tgapShiftBpL\tgapShiftBpR\tgapRefusedL\tgapRefusedR\tflankPidL\tflankPidR\trepeatFracL\trepeatFracR\trepeatGateL\trepeatGateR\tevidenceL\tevidenceR\tinsertSupport\tinsertDeltaB\tinsertDeltaE\n";
 	my %tally;
 	foreach my $c (@{$calls}) {
-		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'flankAlnL'}, $c->{'flankAlnR'}, $c->{'nHopsL'}, $c->{'nHopsR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'intCov'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}, $c->{'nResumes'}, $c->{'resumeShiftBp'}, $c->{'maxResumeGapBp'}, $c->{'ewBlockL'}, $c->{'ewBlockR'}, $c->{'tier'}, $c->{'unresolvedSide'}, $c->{'unresolvedReason'}, $c->{'unresolvedSpanBp'}, $c->{'hopContinuesBpL'}, $c->{'hopContinuesBpR'}, $c->{'hopContigsL'}, $c->{'hopContigsR'}, $c->{'nGapCrossL'}, $c->{'nGapCrossR'}, $c->{'gapCrossBpL'}, $c->{'gapCrossBpR'}, $c->{'gapShiftBpL'}, $c->{'gapShiftBpR'}, $c->{'gapRefusedL'}, $c->{'gapRefusedR'}, $c->{'flankPidL'}, $c->{'flankPidR'}, $c->{'repeatFracL'}, $c->{'repeatFracR'}, $c->{'repeatGateL'}, $c->{'repeatGateR'}, $c->{'evidenceL'}, $c->{'evidenceR'}), "\n";
+		print $OUT join("\t", $c->{'captainID'}, $c->{'srcGenome'}, $c->{'srcContig'}, $c->{'srcBegin'}, $c->{'srcEnd'}, $c->{'srcStrand'}, $c->{'sharedSpan'}, $c->{'tgtGenome'}, $c->{'tgtContig'}, $c->{'tgtBegin'}, $c->{'tgtEnd'}, $c->{'nColinearL'}, $c->{'nColinearR'}, $c->{'beyondL'}, $c->{'beyondR'}, $c->{'elsewhereL'}, $c->{'elsewhereR'}, $c->{'flankAlnL'}, $c->{'flankAlnR'}, $c->{'nHopsL'}, $c->{'nHopsR'}, $c->{'refinedL'}, $c->{'refinedR'}, $c->{'capAnchors'}, $c->{'intCov'}, $c->{'sideCallL'}, $c->{'sideCallR'}, $c->{'siteCall'}, $c->{'elementCall'}, $c->{'measuredL'}, $c->{'measuredR'}, $c->{'warnings'}, $c->{'nResumes'}, $c->{'resumeShiftBp'}, $c->{'maxResumeGapBp'}, $c->{'ewBlockL'}, $c->{'ewBlockR'}, $c->{'tier'}, $c->{'unresolvedSide'}, $c->{'unresolvedReason'}, $c->{'unresolvedSpanBp'}, $c->{'hopContinuesBpL'}, $c->{'hopContinuesBpR'}, $c->{'hopContigsL'}, $c->{'hopContigsR'}, $c->{'nGapCrossL'}, $c->{'nGapCrossR'}, $c->{'gapCrossBpL'}, $c->{'gapCrossBpR'}, $c->{'gapShiftBpL'}, $c->{'gapShiftBpR'}, $c->{'gapRefusedL'}, $c->{'gapRefusedR'}, $c->{'flankPidL'}, $c->{'flankPidR'}, $c->{'repeatFracL'}, $c->{'repeatFracR'}, $c->{'repeatGateL'}, $c->{'repeatGateR'}, $c->{'evidenceL'}, $c->{'evidenceR'}, $c->{'insertSupport'}, $c->{'insertDeltaB'}, $c->{'insertDeltaE'}), "\n";
 		$tally{$c->{'elementCall'}}++;
 	}
 	close($OUT);
@@ -2978,7 +2999,88 @@ sub Opts_check {
 	# OPT-IN, default OFF -- the same discipline as --resume. The prefilter is lossless by
 	# construction rather than by tuning, but "lossless" is a claim about this code, and a default
 	# that quietly changes what a run searches is not something a reader can audit after the fact.
+	# --insert IS CORROBORATION, NEVER A GATE, and the distinction is load-bearing rather than
+	# stylistic. insert hard-filters elements to 15kb-800kb (0 of 870 insert loci are under 15kb)
+	# while relocate has no floor and supplies the ENTIRE sub-15kb class, 29% of the corpus. So a
+	# captain that insert did not resolve is NOT a negative -- insert emits no failure channel at
+	# all (two declared outputs, no `absent`/`untested`), so its silence conflates "no element",
+	# "could not test" and "assembly too fragmented". Gating on it would delete exactly the calls
+	# only this module can make, and would also be the arbiter-bias error: validating a method
+	# against the one it extends.
+	#
+	# WHAT IT IS FOR. insert's boundary comes from an EMPTY SITE (presence/ABSENCE) and this
+	# module's comes from FLANK DIVERGENCE (presence/PRESENCE), against DIFFERENT partner genomes
+	# -- insert needs a genome that LACKS the element, relocate one that HAS it elsewhere. Both can
+	# hold for one captain, so agreement is corroboration by an independent modality rather than a
+	# tool agreeing with itself. Measured on the 829-genus corpus: 393 captains carry both, and the
+	# two boundaries agree to a median 5,754 bp, 36.6% within 1 kb -- against 20.0% within 1 kb for
+	# this module versus starbase hand curation. Two independent METHODS agree at 1 kb nearly twice
+	# as often as either agrees with curation, and the dual-evidence set is 7.6x larger than the 52
+	# starbase boundaries actually curated on flank evidence.
+	#
+	# THE JOIN KEY IS elementCaptainID FROM .insert.stats, NOT the .insert.bed id. insert's own two
+	# outputs are different populations in different namespaces and DO NOT join to each other:
+	# .bed col4 lists tyr genes EXAMINED (16,622 corpus-wide, e.g. `fuslan2_KPA36123.1`) while
+	# .stats col2 lists elements RESOLVED (1,451, e.g. `fusman1_11794`), and their id sets share
+	# ZERO members. The stats ids DO join cleanly to a captain bed. Reading the bed instead would
+	# silently corroborate nothing while appearing to cover 11x more captains.
 	$opts->{'prefilter'} = 0 if (not defined $opts->{'prefilter'});
+
+	# Resolve --insert to a concrete list of .insert.stats files, and FAIL LOUDLY if the user asked
+	# for corroboration and it cannot be provided. Silently proceeding without it would make the
+	# corroboration columns read "no support" for every row, which is indistinguishable from
+	# "insert resolved nothing" -- the same silence-versus-absence conflation this module exists to
+	# avoid reporting.
+	if (defined $opts->{'insert'}) {
+		my @f;
+		if (-d $opts->{'insert'}) { @f = glob("$opts->{'insert'}/*.insert.stats"); }
+		elsif (-f $opts->{'insert'}) { @f = ($opts->{'insert'}); }
+		if (not @f) {
+			die "[FATAL] --insert $opts->{'insert'} contains no .insert.stats file.\n"
+			  . "        Run it first:  starfish insert -a <assembly.tsv> -b <captains.bed> ...\n"
+			  . "        Or omit --insert to run without corroboration (calls are unaffected).\n";
+		}
+		$opts->{'insertFiles'} = \@f;
+	}
+	if ($opts->{'insertFiles'}) {
+		my %ins; my $nrow = 0;
+		foreach my $f (@{$opts->{'insertFiles'}}) {
+			open(my $IH, '<', $f) or next;
+			my %ci;
+			while (my $l = <$IH>) {
+				chomp $l;
+				my @c = split(/\t/, $l);
+				# BY NAME, never by index: insert's column set has changed across versions and a
+				# positional read would silently take the wrong field rather than fail.
+				if ($l =~ m/^#/) {
+					if (not %ci) { $c[0] =~ s/^#//; for my $i (0..$#c) { $ci{$c[$i]} = $i } }
+					next;
+				}
+				next if (not %ci);
+				foreach my $need ('elementCaptainID','elementBegin','elementEnd') {
+					die "[FATAL] $f has no `$need` column -- this is not a starfish insert .stats file\n"
+						if (not defined $ci{$need});
+				}
+				my ($cap,$b,$e) = ($c[$ci{'elementCaptainID'}], $c[$ci{'elementBegin'}], $c[$ci{'elementEnd'}]);
+				next if (not defined $cap or $b !~ m/^\d+$/ or $e !~ m/^\d+$/);
+				($b,$e) = ($e,$b) if ($b > $e);
+				$nrow++;
+				# one element per captain: insert emits a row per EMPTY-SITE PARTNER, so a captain
+				# appears many times with the same element. Keep the longest span rather than the
+				# first, so partner order cannot decide the boundary.
+				if (not exists $ins{$cap} or ($e-$b) > ($ins{$cap}[1]-$ins{$cap}[0])) {
+					$ins{$cap} = [$b,$e];
+				}
+			}
+			close($IH);
+		}
+		$opts->{'insertBoundary'} = \%ins;
+		printf("[insert] %d resolved elements over %d captains from %d file(s) -- CORROBORATION ONLY, no call is gated\n",
+		       $nrow, scalar(keys %ins), scalar(@{$opts->{'insertFiles'}}));
+		die "[FATAL] --insert was given but no usable rows were read. A corroboration source that\n"
+		  . "        silently contributes nothing is indistinguishable from insert resolving nothing.\n"
+			if (not %ins);
+	}
 	$opts->{'upstream'}  = 0 if (not defined $opts->{'upstream'});
 	# 30 kb of internal difference crossed, DERIVED from bp so --chunk does not move it. Set from the
 	# synthetic cargo case, where 2 chunks left a real relocation called SAME_SITE and 6 recovered
