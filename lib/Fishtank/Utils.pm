@@ -317,7 +317,9 @@ sub Gff_gene_hash {
 	
 	while (my $line = <$IN>) {
 		chomp $line;
+		next if ($line =~ m/^#/); # every gff3 opens with ##gff-version, and splitting it warns on every field
 		my ($contigID, $annotator, $featureType, $begin, $end, $NULL1, $strand, $NULL2, $attributes) = split("\t", $line);
+		next if (not defined $featureType);
 		next if (($featureType ne $TARGETFEAT) && ($TARGETFEAT ne 'all')); # only parse TARGETFEAT features or all features
 		$attributes = "\t$attributes";
 		$attributes =~ m/[;\t]$NAMEFIELD([^;]+)/;

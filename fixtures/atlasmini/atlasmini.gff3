@@ -1,0 +1,25 @@
+##gff-version 3
+atlasmini_c1	atlasmini	mRNA	4000	6200	.	+	.	ID=atlasmini_g001;Name=atlasmini_g001;source_protein=aaoarx1-444892at4751
+atlasmini_c1	atlasmini	mRNA	12000	13800	.	-	.	ID=atlasmini_g002;Name=atlasmini_g002;source_protein=aaoarx1-104415at4751
+atlasmini_c1	atlasmini	mRNA	22000	24100	.	+	.	ID=atlasmini_g003;Name=atlasmini_g003;source_protein=aaoarx1-334424at4751
+atlasmini_c1	atlasmini	mRNA	33000	35200	.	-	.	ID=atlasmini_g004;Name=atlasmini_g004;source_protein=aaoarx1-219492at4751
+atlasmini_c1	atlasmini	mRNA	44000	46300	.	+	.	ID=atlasmini_g005;Name=atlasmini_g005;source_protein=aaoarx1-405669at4751
+atlasmini_c1	atlasmini	mRNA	51000	53500	.	+	.	ID=atlasmini_g010;Name=atlasmini_g010;source_protein=HEPHAESTUS_Pvar-Captain
+atlasmini_c1	atlasmini	mRNA	56000	58200	.	-	.	ID=atlasmini_g011;Name=atlasmini_g011;source_protein=artoli3_7113
+atlasmini_c1	atlasmini	mRNA	62000	63500	.	+	.	ID=atlasmini_g012;Name=atlasmini_g012;source_protein=SDF002
+atlasmini_c1	atlasmini	mRNA	70000	71800	.	+	.	ID=atlasmini_g013;Name=atlasmini_g013;source_protein=SDF003
+atlasmini_c1	atlasmini	mRNA	88000	89500	.	-	.	ID=atlasmini_g014;Name=atlasmini_g014;source_protein=SDF009
+atlasmini_c1	atlasmini	mRNA	100000	101500	.	+	.	ID=atlasmini_g015;Name=atlasmini_g015;source_protein=aspcae1_169628
+atlasmini_c1	atlasmini	mRNA	112000	115000	.	-	.	ID=atlasmini_g016;Name=atlasmini_g016;source_protein=cadsp.1_472739
+atlasmini_c1	atlasmini	mRNA	130000	131800	.	+	.	ID=atlasmini_g017;Name=atlasmini_g017;source_protein=psesp.14_KFZ02091.1
+atlasmini_c1	atlasmini	mRNA	141000	143100	.	+	.	ID=atlasmini_g018;Name=atlasmini_g018;source_protein=aaoarx1-389034at4751
+atlasmini_c1	atlasmini	mRNA	152000	154200	.	-	.	ID=atlasmini_g019;Name=atlasmini_g019;source_protein=aaoarx1-138833at4751
+atlasmini_c1	atlasmini	mRNA	163000	164900	.	+	.	ID=atlasmini_g020;Name=atlasmini_g020;source_protein=aaoarx1-240036at4751
+atlasmini_c1	atlasmini	mRNA	172000	174300	.	-	.	ID=atlasmini_g021;Name=atlasmini_g021;source_protein=aaoarx1-371674at4751
+atlasmini_c1	atlasmini	mRNA	183000	185100	.	+	.	ID=atlasmini_g022;Name=atlasmini_g022;source_protein=aaoarx1-297145at4751
+atlasmini_c1	atlasmini	mRNA	194000	196200	.	-	.	ID=atlasmini_g023;Name=atlasmini_g023;source_protein=aaoarx1-280937at4751
+atlasmini_c1	atlasmini	mRNA	206000	208200	.	+	.	ID=atlasmini_g030;Name=atlasmini_g030;source_protein=aaoarx1-419200at4751
+atlasmini_c1	atlasmini	mRNA	217000	219100	.	-	.	ID=atlasmini_g031;Name=atlasmini_g031;source_protein=aaoarx1-417109at4751
+atlasmini_c1	atlasmini	mRNA	229000	231300	.	+	.	ID=atlasmini_g032;Name=atlasmini_g032;source_protein=aaoarx1-474125at4751
+atlasmini_c1	atlasmini	mRNA	240000	242200	.	-	.	ID=atlasmini_g033;Name=atlasmini_g033;source_protein=aaoarx1-389547at4751
+atlasmini_c1	atlasmini	mRNA	251000	253400	.	+	.	ID=atlasmini_g034;Name=atlasmini_g034;source_protein=aaoarx1-362601at4751

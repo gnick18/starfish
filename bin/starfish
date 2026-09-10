@@ -38,6 +38,8 @@ Additional commands:
    locus-viz          execute element\/region alignments with nucmer and
                       generate synteny schematics with gggenomes.
    genome-viz         visualize elements and sites in a genome with circos.
+   atlas              annotate a region against the Starship gene atlas and
+                      render an interactive report of it and its flanks.
    sim                calculate k-mer similarity between captains or elements.
    group              group captains or elements into families based on k-mers.
    extend             extend downstream element boundary using BLASTn alignments.
@@ -127,6 +129,10 @@ main: {
 		usage("\n[$datestring] error: the \'locus-viz\' script should be located in $starfishDIR/main/, but it\'s not..\n") if (! -f "$starfishDIR/main/locus-viz");
 		print "[$datestring] executing command: starfish locus-viz $ARGS\n";
 		system("perl -I $starfishLIB $starfishDIR/main/locus-viz $ARGS");
+	} elsif ($COMMAND eq 'atlas') {
+		usage("\n[$datestring] error: the \'atlas\' script should be located in $starfishDIR/main/, but it\'s not..\n") if (! -f "$starfishDIR/main/atlas");
+		print "[$datestring] executing command: starfish atlas $ARGS\n";
+		system("perl -I $starfishLIB $starfishDIR/main/atlas $ARGS");
 	} elsif ($COMMAND eq 'genome-viz') {
 		usage("\n[$datestring] error: the \'genome-viz\' script should be located in $starfishDIR/main/, but it\'s not..\n") if (! -f "$starfishDIR/main/genome-viz");
 		print "[$datestring] executing command: starfish genome-viz $ARGS\n";

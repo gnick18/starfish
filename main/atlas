@@ -1,0 +1,465 @@
+#!/usr/bin/env perl
+use warnings;
+use strict;
+use Data::Dumper;
+use File::Basename;
+use Getopt::Long qw(:config auto_abbrev no_ignore_case);
+use Sort::Naturally;
+use FileHandle;
+use Cwd 'abs_path';
+# Fishtank lib
+use Fishtank::Utils qw(Commandline_check Fasta_hash_nospace Gff_gene_hash dim_1_hash Open_FH Format_check_fasta Format_check_gff);
+
+# THE SPLIT BETWEEN THIS SCRIPT AND aux/atlas-report.py, stated once so nobody has to infer it.
+# This script ACQUIRES: it validates the region against the assembly, cuts the window, pulls the
+# genes and their proteins, and runs the searches with the same defaults `starfish annotate` uses,
+# so a call made here and a call made there mean the same thing. It writes every raw search output
+# to --outdir and does not interpret any of it. aux/atlas-report.py JOINS and RENDERS. The seam is
+# the files on disk, which means a user can rerun the report with a different atlas or a different
+# threshold without paying for the searches again, and can check any call in the report against a
+# raw hmmsearch table sitting next to it.
+
+sub usage {
+	my $message = shift;
+	my $usage = qq/
+usage: starfish atlas [args]
+
+annotate a Starship region against the Starship gene atlas and render an
+interactive report of the element and its flanks.
+
+Required:
+-a, --assembly     FILE   2 column tsv: genomeID, path to assembly FASTA.
+-g, --gff          FILE   2 column tsv: genomeID, path to GFF.
+-P, --proteins     FILE   FASTA file of amino acid sequences for annotated genes.
+                          (can be one file per genome, or one for all)
+-x, --prefix       STR    prefix for naming all output files.
+-o, --outdir       DIR    output directory.
+
+Required, one of:
+-r, --region       STR    region to annotate, as contigID:begin-end.
+                          (repeatable; genomeID is parsed from contigID)
+-b, --bed          FILE   BED of regions to annotate: contigID, begin, end, name.
+
+Required, with defaults:
+-U, --upstream     INT    bp of flank to annotate and draw upstream of the region.
+                          (default: 50000)
+-D, --downstream   INT    bp of flank to annotate and draw downstream.
+                          (default: 50000)
+-c, --captainDist  INT    warn if no captain is found within this distance of a
+                          region end. (default: 30000)
+-s, --separator    STR    character separating genomeID from featureID.
+                          (default: '_')
+-n, --nameField    STR    GFF attribute field where features are named.
+                          (default: 'Name=')
+--targetFeat       STR    feature to parse from GFF file.
+                          (default: mRNA)
+-T, --threads      INT    number of threads to use for parallel processes.
+                          (default: 2)
+--hmmsearchopts    STR    options to pass to hmmsearch.
+                          (default: '--max -E 0.001')
+--diamondopts      STR    options to pass to diamond blastp.
+                          (default: '--evalue 1e-5 --id 30 --query-cover 50
+                          --max-target-seqs 5 --more-sensitive')
+
+Optional:
+--atlas            FILE   atlas DIAMOND database (.dmnd) of family
+                          representatives. (see aux\/build-atlas-db.sh)
+--atlasMeta        FILE   atlas family metadata tsv, keyed by family.
+                          (required if --atlas)
+-p, --profile      FILE   additional profile HMM file to search.
+                          (repeatable; e.g. your own Pfam subset)
+-t, --tempdir      DIR    directory for writing temporary files.
+                          (default: --outdir)
+--noCheck                 skip format checking.
+-f, --force               force all steps, instead of skipping if output exists.
+-h, --help                print more details and exit.
+
+/;
+	if (not defined $message) {
+		$message = $usage;
+	} else {
+		$message = "$message\nuse -h for more details\n\n" ;
+	}
+	die($message);
+}
+
+main: {
+
+	my %opts;
+	GetOptions(\%opts,
+		'assembly|a=s',
+		'gff|g=s',
+		'proteins|P=s',
+		'region|r=s@',
+		'bed|b=s',
+		'prefix|x=s',
+		'outdir|o=s',
+		'upstream|U=i',
+		'downstream|D=i',
+		'captainDist|captaindist|c=i',
+		'separator|s=s',
+		'nameField|namefield|n=s',
+		'targetFeat=s',
+		'threads|T=i',
+		'hmmsearchopts=s',
+		'diamondopts=s',
+		'atlas=s',
+		'atlasMeta|atlasmeta=s',
+		'profile|p=s@',
+		'tempdir|t=s',
+		'noCheck|nocheck',
+		'force|f',
+		'h|help');
+	Opts_check(\%opts);
+
+	my ($starfishEXE, $mainDIR) = fileparse(abs_path($0));
+	my $STARFISHDIR = abs_path("$mainDIR..");
+	my $DB = "$STARFISHDIR/db";
+	my $AUX = "$STARFISHDIR/aux";
+
+	# check dependencies. diamond is only required if an atlas database was provided, so the
+	# curated-HMM path stays runnable on a machine that has nothing but hmmer.
+	my @commandlines = ("hmmsearch");
+	push @commandlines, "diamond" if (defined $opts{'atlas'});
+	Commandline_check(\@commandlines);
+
+	my $datestring = localtime();
+	my $OUTDIR = $opts{'outdir'};
+	my $TEMPDIR = $opts{'tempdir'};
+	my $PREFIX = $opts{'prefix'};
+	my $SEP = $opts{'separator'};
+
+	print "Key parameters:
+flank          ${\ $opts{'upstream'}} bp upstream, ${\ $opts{'downstream'}} bp downstream
+captainDist    $opts{'captainDist'} bp
+hmmsearch      $opts{'hmmsearchopts'}\n";
+	print "diamond        $opts{'diamondopts'}\n" if (defined $opts{'atlas'});
+	print "\n";
+
+	######################################################################
+	# 1. load inputs
+	######################################################################
+
+	my ($ome2assembly) = dim_1_hash($opts{'assembly'}, "\t", "0:1");
+	my ($ome2gff) = dim_1_hash($opts{'gff'}, "\t", "0:1");
+
+	if (not defined $opts{'noCheck'}) {
+		foreach my $ome (keys %{$ome2assembly}) {
+			usage("\n[$datestring] error: the assembly file for $ome does not exist: $ome2assembly->{$ome}\n") if (! -f $ome2assembly->{$ome});
+			Format_check_fasta($ome2assembly->{$ome}, $SEP);
+		}
+		foreach my $ome (keys %{$ome2gff}) {
+			usage("\n[$datestring] error: the gff file for $ome does not exist: $ome2gff->{$ome}\n") if (! -f $ome2gff->{$ome});
+			Format_check_gff($ome2gff->{$ome}, $SEP, $opts{'nameField'}, $opts{'targetFeat'});
+		}
+	}
+
+	my ($regions) = Parse_regions(\%opts, $SEP);
+	$datestring = localtime();
+	print "[$datestring] annotating ${\ scalar @{$regions}} region(s)\n";
+
+	######################################################################
+	# 2. cut each window out of its contig and collect its genes
+	######################################################################
+
+	my ($bedOUT) = Open_FH("$OUTDIR/$PREFIX.window.bed", "#contigID\tbegin\tend\tgeneID\tregion\tstrand\twindow\n");
+	my ($regOUT) = Open_FH("$OUTDIR/$PREFIX.regions.tsv", "#region\tome\tcontigID\tcontigLength\tbegin\tend\twindowBegin\twindowEnd\tclippedUp\tclippedDown\tnGenes\n");
+
+	my %wantedProteins;   # geneID -> 1, the union across regions, searched once
+	my %geneCount;
+
+	foreach my $region (@{$regions}) {
+		my $ome = $region->{'ome'};
+		usage("\n[$datestring] error: no assembly provided for genome \'$ome\', parsed from contig \'$region->{'contig'}\'\n") if (not defined $ome2assembly->{$ome});
+		usage("\n[$datestring] error: no gff provided for genome \'$ome\', parsed from contig \'$region->{'contig'}\'\n") if (not defined $ome2gff->{$ome});
+
+		# contig length is what makes a clipped flank distinguishable from a short one. A flank that
+		# ran off the end of a contig is not evidence of anything, and the report must be able to say so.
+		my ($assembly) = Fasta_hash_nospace($ome2assembly->{$ome});
+		usage("\n[$datestring] error: contig \'$region->{'contig'}\' not found in $ome2assembly->{$ome}\n") if (not defined $assembly->{$region->{'contig'}});
+		my $contigLength = length($assembly->{$region->{'contig'}});
+		usage("\n[$datestring] error: region $region->{'name'} ends at $region->{'end'} but contig $region->{'contig'} is only $contigLength bp long\n") if ($region->{'end'} > $contigLength);
+
+		my $windowBegin = $region->{'begin'} - $opts{'upstream'};
+		my $windowEnd = $region->{'end'} + $opts{'downstream'};
+		my $clippedUp = 0;
+		my $clippedDown = 0;
+		if ($windowBegin < 1) {
+			$clippedUp = 1 - $windowBegin;
+			$windowBegin = 1;
+		}
+		if ($windowEnd > $contigLength) {
+			$clippedDown = $windowEnd - $contigLength;
+			$windowEnd = $contigLength;
+		}
+
+		my ($genes) = Gff_gene_hash($ome2gff->{$ome}, $opts{'nameField'}, $opts{'targetFeat'});
+		my $n = 0;
+		foreach my $geneID (nsort keys %{$genes->{$region->{'contig'}}}) {
+			my (undef, undef, undef, $begin, $end, undef, $strand) = split("\t", $genes->{$region->{'contig'}}->{$geneID});
+			next if ($end < $windowBegin || $begin > $windowEnd);
+			# a gene is assigned to the window it OVERLAPS MOST, so a gene straddling a boundary
+			# lands somewhere deterministic instead of in whichever window is tested first.
+			my $window = Assign_window($begin, $end, $region->{'begin'}, $region->{'end'});
+			print $bedOUT "$region->{'contig'}\t$begin\t$end\t$geneID\t$region->{'name'}\t$strand\t$window\n";
+			$wantedProteins{$geneID} = 1;
+			$n++;
+		}
+		$geneCount{$region->{'name'}} = $n;
+		print $regOUT "$region->{'name'}\t$ome\t$region->{'contig'}\t$contigLength\t$region->{'begin'}\t$region->{'end'}\t$windowBegin\t$windowEnd\t$clippedUp\t$clippedDown\t$n\n";
+		$datestring = localtime();
+		print "[$datestring] $region->{'name'}: $n genes in $region->{'contig'}:$windowBegin-$windowEnd\n";
+		warn("[$datestring] warning: region $region->{'name'} has no annotated genes in its window; check --nameField and --targetFeat against your gff\n") if ($n == 0);
+	}
+	close $bedOUT;
+	close $regOUT;
+
+	######################################################################
+	# 3. pull the proteins for those genes
+	######################################################################
+
+	my ($proteins) = Fasta_hash_nospace($opts{'proteins'});
+	my ($faaOUT) = Open_FH("$OUTDIR/$PREFIX.proteins.faa");
+	my @missing;
+	my $found = 0;
+	my $cleaned = 0;
+	foreach my $geneID (nsort keys %wantedProteins) {
+		if (not defined $proteins->{$geneID}) {
+			push @missing, $geneID;
+			next;
+		}
+		# SANITIZE. hmmsearch refuses a sequence file containing '-' and real proteomes contain
+		# both alignment gaps (if the file was ever cut from an alignment) and '*' stop characters.
+		# Refusing the run over a character the user cannot see would be the wrong failure; silently
+		# changing residues would be worse, so the count of altered sequences is reported.
+		my $seq = uc($proteins->{$geneID});
+		my $clean = $seq;
+		$clean =~ s/[-.]//g;
+		$clean =~ s/\*+$//;
+		$clean =~ s/\*/X/g;
+		$cleaned++ if ($clean ne $seq);
+		if ($clean eq '') {
+			push @missing, $geneID;
+			next;
+		}
+		print $faaOUT ">$geneID\n$clean\n";
+		$found++;
+	}
+	close $faaOUT;
+	$datestring = localtime();
+	print "[$datestring] pulled $found of ${\ scalar keys %wantedProteins} proteins from $opts{'proteins'}\n";
+	print "[$datestring] removed gap or stop characters from $cleaned sequence(s) so hmmsearch can read them\n" if ($cleaned > 0);
+	if (scalar @missing > 0) {
+		my ($missOUT) = Open_FH("$OUTDIR/$PREFIX.missing_proteins.ids");
+		print $missOUT "$_\n" foreach (@missing);
+		close $missOUT;
+		# NOT fatal, but never silent: a gene with no protein cannot be searched, so it will appear
+		# in the report as unassigned for a reason that has nothing to do with the atlas.
+		warn("[$datestring] warning: ${\ scalar @missing} of ${\ scalar keys %wantedProteins} genes have no sequence in $opts{'proteins'} and cannot be searched (ids in $OUTDIR/$PREFIX.missing_proteins.ids)\n");
+	}
+	usage("\n[$datestring] error: not a single gene in any window has a protein sequence in $opts{'proteins'}; check that its headers are formatted like the gff \'$opts{'nameField'}\' field\n") if ($found == 0);
+
+	######################################################################
+	# 4. search
+	######################################################################
+
+	my ($profiles) = Profile_set($DB, $opts{'profile'}, $TEMPDIR);
+	my @searched;
+	foreach my $p (@{$profiles}) {
+		my $out = "$OUTDIR/$PREFIX.$p->{'set'}.domtbl";
+		if (-f $out && not defined $opts{'force'}) {
+			$datestring = localtime();
+			print "[$datestring] skipping $p->{'set'} search, $out already exists\n";
+			push @searched, {%{$p}, 'domtbl' => $out};
+			next;
+		}
+		$datestring = localtime();
+		print "[$datestring] searching $p->{'set'} profiles\n";
+		my $cmd = "hmmsearch $opts{'hmmsearchopts'} --cpu $opts{'threads'} --domtblout $out $p->{'file'} $OUTDIR/$PREFIX.proteins.faa > /dev/null 2>&1";
+		my $status = system($cmd);
+		usage("\n[$datestring] error: hmmsearch failed on $p->{'file'}\n") if ($status != 0);
+		push @searched, {%{$p}, 'domtbl' => $out};
+	}
+
+	my $atlasHits = "";
+	if (defined $opts{'atlas'}) {
+		$atlasHits = "$OUTDIR/$PREFIX.atlas.m8";
+		if (-f $atlasHits && not defined $opts{'force'}) {
+			$datestring = localtime();
+			print "[$datestring] skipping atlas search, $atlasHits already exists\n";
+		} else {
+			$datestring = localtime();
+			print "[$datestring] searching the atlas\n";
+			my $cmd = "diamond blastp --quiet --threads $opts{'threads'} $opts{'diamondopts'} --db $opts{'atlas'} --query $OUTDIR/$PREFIX.proteins.faa --outfmt 6 qseqid sseqid pident length evalue bitscore qcovhsp scovhsp --out $atlasHits";
+			my $status = system($cmd);
+			usage("\n[$datestring] error: diamond blastp failed against $opts{'atlas'}\n") if ($status != 0);
+		}
+	}
+
+	######################################################################
+	# 5. join and render
+	######################################################################
+
+	usage("\n[$datestring] error: the \'atlas-report.py\' script should be located in $AUX/, but it\'s not..\n") if (! -f "$AUX/atlas-report.py");
+	my $cmd = "python3 $AUX/atlas-report.py"
+		. " --windowbed $OUTDIR/$PREFIX.window.bed"
+		. " --regions $OUTDIR/$PREFIX.regions.tsv"
+		. " --prefix $PREFIX"
+		. " --outdir $OUTDIR"
+		. " --captaindist $opts{'captainDist'}"
+		. " --fammeta $DB/starship_families.meta.tsv";
+	$cmd .= " --domtbl $_->{'set'}=$_->{'domtbl'}" foreach (@searched);
+	$cmd .= " --atlashits $atlasHits" if ($atlasHits ne "");
+	$cmd .= " --atlasmeta $opts{'atlasMeta'}" if (defined $opts{'atlasMeta'});
+	$datestring = localtime();
+	print "[$datestring] building tables and report\n";
+	my $status = system($cmd);
+	usage("\n[$datestring] error: atlas-report.py failed\n") if ($status != 0);
+
+	$datestring = localtime();
+	print "[$datestring] done\n";
+}
+
+sub Assign_window {
+	# IN / UP / DOWN by greatest overlap. UP and DOWN are GENOMIC here (UP = lower coordinates);
+	# atlas-report.py re-orients them into element frame once it knows where the captain is, because
+	# the atlas defines UP as the CAPTAIN-SIDE flank and that cannot be known until after the search.
+	my ($begin, $end, $regionBegin, $regionEnd) = @_;
+	my $inside = 0;
+	my $lo = ($begin > $regionBegin) ? $begin : $regionBegin;
+	my $hi = ($end < $regionEnd) ? $end : $regionEnd;
+	$inside = $hi - $lo + 1 if ($hi >= $lo);
+	my $before = ($begin < $regionBegin) ? (($end < $regionBegin ? $end : $regionBegin - 1) - $begin + 1) : 0;
+	my $after = ($end > $regionEnd) ? ($end - ($begin > $regionEnd ? $begin : $regionEnd + 1) + 1) : 0;
+	$before = 0 if ($before < 0);
+	$after = 0 if ($after < 0);
+	return('IN') if ($inside >= $before && $inside >= $after);
+	return('UP') if ($before >= $after);
+	return('DOWN');
+}
+
+sub Parse_regions {
+	my ($opts, $SEP) = @_;
+	my @regions;
+	my $datestring = localtime();
+	if (defined $opts->{'region'}) {
+		my $i = 0;
+		foreach my $r (@{$opts->{'region'}}) {
+			$i++;
+			usage("\n[$datestring] error: could not parse --region \'$r\'; expected contigID:begin-end\n") if ($r !~ m/^(\S+):(\d+)-(\d+)$/);
+			my ($contig, $begin, $end) = ($1, $2, $3);
+			usage("\n[$datestring] error: --region \'$r\' begins at or after it ends\n") if ($begin >= $end);
+			push @regions, {'name' => "region$i", 'contig' => $contig, 'begin' => $begin, 'end' => $end, 'ome' => Ome_from_contig($contig, $SEP)};
+		}
+	} else {
+		open (my $IN, '<', $opts->{'bed'}) or usage("\n[$datestring] error: cannot open $opts->{'bed'} for reading\n");
+		my $i = 0;
+		while (my $line = <$IN>) {
+			next if ($line =~ m/^#/);
+			chomp $line;
+			next if ($line =~ m/^\s*$/);
+			$i++;
+			my ($contig, $begin, $end, $name) = split("\t", $line);
+			usage("\n[$datestring] error: line $i of $opts->{'bed'} is not a 3+ column bed\n") if (not defined $end);
+			$name = "region$i" if (not defined $name || $name eq "");
+			usage("\n[$datestring] error: region $name begins at or after it ends\n") if ($begin >= $end);
+			push @regions, {'name' => $name, 'contig' => $contig, 'begin' => $begin, 'end' => $end, 'ome' => Ome_from_contig($contig, $SEP)};
+		}
+		close $IN;
+		usage("\n[$datestring] error: no regions parsed from $opts->{'bed'}\n") if (scalar @regions == 0);
+	}
+	my %seen;
+	foreach my $r (@regions) {
+		my $datestring = localtime();
+		usage("\n[$datestring] error: region name \'$r->{'name'}\' is used more than once\n") if (defined $seen{$r->{'name'}});
+		$seen{$r->{'name'}} = 1;
+	}
+	return(\@regions);
+}
+
+sub Ome_from_contig {
+	my ($contig, $SEP) = @_;
+	my @parts = split/$SEP/, $contig;
+	return($parts[0]);
+}
+
+sub Profile_set {
+	# The curated reference set that ships with starfish, in the order a call is trusted. The two
+	# gzipped libraries are decompressed into --tempdir because hmmsearch will not read them
+	# compressed, and shipping them uncompressed would add 12 MB to the repository for no gain.
+	my ($DB, $extra, $TEMPDIR) = @_;
+	my @profiles = (
+		{'set' => 'captain', 'file' => "$DB/YRsuperfams.p1-512.hmm"},
+		{'set' => 'duf3723', 'file' => "$DB/duf3723.hmm"},
+		{'set' => 'fre',     'file' => "$DB/fre.hmm"},
+		{'set' => 'nlr',     'file' => "$DB/nlr.hmm"},
+		{'set' => 'plp',     'file' => "$DB/plp.hmm"},
+		{'set' => 'myb',     'file' => "$DB/myb.hmm"},
+	);
+	foreach my $gz ('starship_specific', 'starship_enriched_notsig') {
+		my $datestring = localtime();
+		if (! -f "$DB/$gz.hmm.gz") {
+			warn("[$datestring] warning: $DB/$gz.hmm.gz is missing, so its families cannot be called\n");
+			next;
+		}
+		my $flat = "$TEMPDIR/$gz.hmm";
+		if (! -f $flat) {
+			my $status = system("gzip -dc $DB/$gz.hmm.gz > $flat");
+			usage("\n[$datestring] error: could not decompress $DB/$gz.hmm.gz\n") if ($status != 0);
+		}
+		push @profiles, {'set' => $gz, 'file' => $flat};
+	}
+	my @kept;
+	foreach my $p (@profiles) {
+		my $datestring = localtime();
+		if (! -f $p->{'file'}) {
+			warn("[$datestring] warning: $p->{'file'} is missing, so its families cannot be called\n");
+			next;
+		}
+		push @kept, $p;
+	}
+	if (defined $extra) {
+		my $i = 0;
+		foreach my $f (@{$extra}) {
+			$i++;
+			my $datestring = localtime();
+			usage("\n[$datestring] error: --profile $f does not exist\n") if (! -f $f);
+			push @kept, {'set' => "user$i", 'file' => $f};
+		}
+	}
+	return(\@kept);
+}
+
+sub Opts_check {
+	my ($opts) = @_;
+	usage() if (exists $opts->{'h'});
+	usage("\nError: please provide a tsv with genomeID and path to assembly file\n") if (not defined $opts->{'assembly'});
+	usage("\nError: the file provided to --assembly does not exist\n") if (! -f $opts->{'assembly'});
+	usage("\nError: please provide a tsv with genomeID and path to gff file\n") if (not defined $opts->{'gff'});
+	usage("\nError: the file provided to --gff does not exist\n") if (! -f $opts->{'gff'});
+	usage("\nError: please provide a fasta of amino acid sequences with -P\n") if (not defined $opts->{'proteins'});
+	usage("\nError: the file provided to --proteins does not exist\n") if (! -f $opts->{'proteins'});
+	usage("\nError: please provide either --region or --bed\n") if ((not defined $opts->{'region'}) && (not defined $opts->{'bed'}));
+	usage("\nError: please provide either --region or --bed, not both\n") if (defined $opts->{'region'} && defined $opts->{'bed'});
+	usage("\nError: the file provided to --bed does not exist\n") if (defined $opts->{'bed'} && ! -f $opts->{'bed'});
+	usage("\nError: please provide a prefix for naming all output files\n") if (not defined $opts->{'prefix'});
+	usage("\nError: the prefix for naming files cannot contain '/'\n") if ($opts->{'prefix'} =~ m/\//);
+	usage("\nError: please provide an output directory\n") if (not defined $opts->{'outdir'});
+	usage("\nError: the provided output directory does not exist\n") if (! -d $opts->{'outdir'});
+	usage("\nError: --atlasMeta is required when --atlas is provided\n") if (defined $opts->{'atlas'} && not defined $opts->{'atlasMeta'});
+	usage("\nError: the file provided to --atlas does not exist\n") if (defined $opts->{'atlas'} && ! -f $opts->{'atlas'});
+	usage("\nError: the file provided to --atlasMeta does not exist\n") if (defined $opts->{'atlasMeta'} && ! -f $opts->{'atlasMeta'});
+	$opts->{'separator'} = '_' if (not defined $opts->{'separator'});
+	$opts->{'nameField'} = 'Name=' if (not defined $opts->{'nameField'});
+	$opts->{'targetFeat'} = 'mRNA' if (not defined $opts->{'targetFeat'});
+	$opts->{'upstream'} = 50000 if (not defined $opts->{'upstream'});
+	$opts->{'downstream'} = 50000 if (not defined $opts->{'downstream'});
+	$opts->{'captainDist'} = 30000 if (not defined $opts->{'captainDist'});
+	$opts->{'threads'} = 2 if (not defined $opts->{'threads'});
+	$opts->{'hmmsearchopts'} = '--max -E 0.001' if (not defined $opts->{'hmmsearchopts'});
+	$opts->{'diamondopts'} = '--evalue 1e-5 --id 30 --query-cover 50 --max-target-seqs 5 --more-sensitive' if (not defined $opts->{'diamondopts'});
+	$opts->{'tempdir'} = $opts->{'outdir'} if (not defined $opts->{'tempdir'});
+	usage("\nError: --upstream cannot be negative\n") if ($opts->{'upstream'} < 0);
+	usage("\nError: --downstream cannot be negative\n") if ($opts->{'downstream'} < 0);
+	usage("\nError: the provided temporary directory does not exist\n") if (! -d $opts->{'tempdir'});
+}
